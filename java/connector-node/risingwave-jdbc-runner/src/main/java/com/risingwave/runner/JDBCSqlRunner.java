@@ -55,7 +55,9 @@ public class JDBCSqlRunner {
             Statement stmt = connection.createStatement();
             for (int i = 0; i < sqls.length; i++) {
                 String sql = sqls[i];
-                int result = stmt.executeUpdate(sql);
+                if (stmt.execute(sql)) {
+                    stmt.getResultSet().close();
+                }
             }
             connection.commit();
             LOG.info("[JDBCRunner] Transaction committed successfully, SQL statements executed");

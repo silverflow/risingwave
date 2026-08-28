@@ -52,6 +52,7 @@ pub const SNOWFLAKE_SINK_V2: &str = "snowflake_v2";
 
 const SNOWFLAKE_CDC_BATCH_TABLE: &str = "rw_snowflake_sink_cdc_batch";
 const SNOWFLAKE_CDC_STAGE_SUFFIX: &str = "__rw_cdc_v2";
+const SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS: u32 = 60;
 
 const AUTH_METHOD_PASSWORD: &str = "password";
 const AUTH_METHOD_KEY_PAIR_FILE: &str = "key_pair_file";
@@ -793,6 +794,7 @@ impl SinglePhaseCommitCoordinator for SnowflakeSinkCommitter {
     async fn init(&mut self) -> Result<()> {
         if let Some(client) = &self.client {
             // Todo: move this to validate
+            client.execute_quiesce_merge_into_task().await?;
             client.execute_refresh_legacy_pipe().await?;
             client.execute_create_pipe().await?;
             client.execute_create_merge_into_task().await?;
@@ -905,6 +907,15 @@ impl SnowflakeJniClient {
                 .await?;
             self.jdbc_client
                 .execute_sql_sync(vec![start_task_sql])
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn execute_quiesce_merge_into_task(&self) -> Result<()> {
+        if self.snowflake_task_context.task_name.is_some() {
+            self.jdbc_client
+                .execute_sql_sync(build_quiesce_task_sqls(&self.snowflake_task_context))
                 .await?;
         }
         Ok(())
@@ -1147,6 +1158,58 @@ fn build_start_task_sql(snowflake_task_context: &SnowflakeTaskContext) -> String
         task_name.as_ref().unwrap()
     );
     format!("ALTER TASK {} RESUME", full_task_name)
+}
+
+fn build_quiesce_task_sqls(snowflake_task_context: &SnowflakeTaskContext) -> Vec<String> {
+    let SnowflakeTaskContext {
+        task_name,
+        database,
+        schema_name: schema,
+        ..
+    } = snowflake_task_context;
+    let task_name = task_name.as_ref().unwrap();
+    let full_task_name = format!(r#""{}"."{}"."{}""#, database, schema, task_name);
+    let full_task_name_literal = full_task_name.replace('\'', "''");
+    let task_name_literal = task_name.replace('\'', "''");
+    let database_literal = database.replace('\'', "''");
+    let schema_literal = schema.replace('\'', "''");
+    let timeout = SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS;
+
+    let suspend_task_sql = format!("ALTER TASK IF EXISTS {full_task_name} SUSPEND");
+    let cancel_task_sql =
+        format!("SELECT SYSTEM$USER_TASK_CANCEL_ONGOING_EXECUTIONS('{full_task_name_literal}')");
+    let wait_for_task_sql = format!(
+        r#"EXECUTE IMMEDIATE $$
+DECLARE
+    task_quiescence_timeout EXCEPTION (-20001, 'Timed out waiting for the existing RisingWave Snowflake sink task to stop.');
+    running_count NUMBER DEFAULT 1;
+    attempts NUMBER DEFAULT 0;
+BEGIN
+    WHILE (attempts <= {timeout}) DO
+        running_count := (
+            SELECT COUNT(*)
+            FROM TABLE("{database}".INFORMATION_SCHEMA.TASK_HISTORY(
+                RESULT_LIMIT => 10000,
+                TASK_NAME => '{task_name_literal}'
+            ))
+            WHERE STATE = 'EXECUTING'
+              AND DATABASE_NAME = '{database_literal}'
+              AND SCHEMA_NAME = '{schema_literal}'
+        );
+        IF (running_count = 0) THEN
+            RETURN 'Task is quiescent';
+        END IF;
+        IF (attempts = {timeout}) THEN
+            RAISE task_quiescence_timeout;
+        END IF;
+        CALL SYSTEM$WAIT(1, 'SECONDS');
+        attempts := attempts + 1;
+    END WHILE;
+END;
+$$"#
+    );
+
+    vec![suspend_task_sql, cancel_task_sql, wait_for_task_sql]
 }
 
 fn build_drop_task_sql(snowflake_task_context: &SnowflakeTaskContext) -> String {
@@ -1670,6 +1733,39 @@ END;"#;
             sql,
             r#"ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" REFRESH"#
         );
+    }
+
+    #[test]
+    fn test_quiesce_task_before_legacy_pipe_refresh() {
+        let context = SnowflakeTaskContext {
+            task_name: Some("test_task".to_owned()),
+            database: "test_db".to_owned(),
+            schema_name: "test_schema".to_owned(),
+            ..Default::default()
+        };
+
+        let sqls = build_quiesce_task_sqls(&context);
+        assert_eq!(sqls.len(), 3);
+        assert_eq!(
+            sqls[0],
+            r#"ALTER TASK IF EXISTS "test_db"."test_schema"."test_task" SUSPEND"#
+        );
+        assert_eq!(
+            sqls[1],
+            r#"SELECT SYSTEM$USER_TASK_CANCEL_ONGOING_EXECUTIONS('"test_db"."test_schema"."test_task"')"#
+        );
+
+        let wait_sql = normalize_sql(&sqls[2]);
+        assert!(wait_sql.contains(
+            r#"FROM TABLE("test_db".INFORMATION_SCHEMA.TASK_HISTORY( RESULT_LIMIT => 10000, TASK_NAME => 'test_task' ))"#
+        ));
+        assert!(wait_sql.contains("WHERE STATE = 'EXECUTING'"));
+        assert!(wait_sql.contains("DATABASE_NAME = 'test_db'"));
+        assert!(wait_sql.contains("SCHEMA_NAME = 'test_schema'"));
+        assert!(wait_sql.contains(&format!(
+            "IF (attempts = {}) THEN",
+            SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS
+        )));
     }
 
     #[test]
