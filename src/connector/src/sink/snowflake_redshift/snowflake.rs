@@ -50,6 +50,9 @@ use crate::sink::{
 
 pub const SNOWFLAKE_SINK_V2: &str = "snowflake_v2";
 
+const SNOWFLAKE_CDC_BATCH_TABLE: &str = "rw_snowflake_sink_cdc_batch";
+const SNOWFLAKE_CDC_STAGE_SUFFIX: &str = "__rw_cdc_v2";
+
 const AUTH_METHOD_PASSWORD: &str = "password";
 const AUTH_METHOD_KEY_PAIR_FILE: &str = "key_pair_file";
 const AUTH_METHOD_KEY_PAIR_OBJECT: &str = "key_pair_object";
@@ -57,6 +60,13 @@ const PROP_AUTH_METHOD: &str = "auth.method";
 
 pub fn build_full_table_name(database: &str, schema_name: &str, table_name: &str) -> String {
     format!(r#""{}"."{}"."{}""#, database, schema_name, table_name)
+}
+
+fn build_snowflake_cdc_stage_path(target_table_name: &str, sink_id: SinkId) -> String {
+    format!(
+        "{target_table_name}{SNOWFLAKE_CDC_STAGE_SUFFIX}_{}",
+        sink_id.as_raw_id()
+    )
 }
 
 #[serde_as]
@@ -356,6 +366,7 @@ impl SnowflakeV2Config {
         is_append_only: bool,
         schema: &Schema,
         pk_indices: &Vec<usize>,
+        sink_id: SinkId,
     ) -> Result<Option<(SnowflakeTaskContext, JdbcJniClient)>> {
         if !self.auto_schema_change
             && is_append_only
@@ -396,6 +407,10 @@ impl SnowflakeV2Config {
             snowflake_task_ctx.stage = Some(stage);
             if is_append_only {
                 snowflake_task_ctx.pipe_name = Some(format!("{}_pipe", target_table_name));
+                snowflake_task_ctx.stage_path = Some(target_table_name.clone());
+            } else {
+                snowflake_task_ctx.stage_path =
+                    Some(build_snowflake_cdc_stage_path(&target_table_name, sink_id));
             }
         }
         if !is_append_only {
@@ -510,6 +525,7 @@ impl Sink for SnowflakeV2Sink {
                 self.is_append_only,
                 &self.schema,
                 &self.pk_indices,
+                self.param.sink_id,
             )?
         {
             let client = SnowflakeJniClient::new(client, snowflake_task_ctx);
@@ -597,6 +613,11 @@ impl SnowflakeSinkWriter {
             SinkError::Config(anyhow!("table.name is required for Snowflake JDBC sink"))
         })?;
         if config.with_s3 {
+            let staging_path = if is_append_only {
+                table_name.clone()
+            } else {
+                build_snowflake_cdc_stage_path(&table_name, writer_param.sink_id)
+            };
             let s3_writer = SnowflakeRedshiftSinkS3Writer::new(
                 config.s3_inner.ok_or_else(|| {
                     SinkError::Config(anyhow!(
@@ -606,7 +627,7 @@ impl SnowflakeSinkWriter {
                 schema,
                 Some(writer_param.actor_id.as_raw_id()),
                 is_append_only,
-                table_name,
+                staging_path,
             )?;
             Ok(Self::S3(s3_writer))
         } else {
@@ -687,6 +708,7 @@ pub struct SnowflakeTaskContext {
 
     // only s3 writer
     pub stage: Option<String>,
+    pub stage_path: Option<String>,
     pub pipe_name: Option<String>,
 }
 pub struct SnowflakeSinkCommitter {
@@ -704,8 +726,8 @@ impl SnowflakeSinkCommitter {
         sink_id: SinkId,
     ) -> Result<Self> {
         let (client, periodic_task_handle, shutdown_sender) =
-            if let Some((snowflake_task_ctx, client)) =
-                config.build_snowflake_task_ctx_jdbc_client(is_append_only, schema, pk_indices)?
+            if let Some((snowflake_task_ctx, client)) = config
+                .build_snowflake_task_ctx_jdbc_client(is_append_only, schema, pk_indices, sink_id)?
             {
                 let (periodic_task_handle, shutdown_sender) =
                     if snowflake_task_ctx.pipe_name.is_some() {
@@ -771,7 +793,7 @@ impl SinglePhaseCommitCoordinator for SnowflakeSinkCommitter {
     async fn init(&mut self) -> Result<()> {
         if let Some(client) = &self.client {
             // Todo: move this to validate
-            client.execute_drop_legacy_pipe().await?;
+            client.execute_refresh_legacy_pipe().await?;
             client.execute_create_pipe().await?;
             client.execute_create_merge_into_task().await?;
         }
@@ -950,7 +972,12 @@ impl SnowflakeJniClient {
                     SinkError::Config(anyhow!("snowflake.stage is required for S3 writer"))
                 })?,
                 pipe_name,
-                &self.snowflake_task_context.target_table_name,
+                self.snowflake_task_context
+                    .stage_path
+                    .as_ref()
+                    .ok_or_else(|| {
+                        SinkError::Config(anyhow!("stage path is required for S3 writer"))
+                    })?,
             );
             self.jdbc_client
                 .execute_sql_sync(vec![create_pipe_sql])
@@ -959,21 +986,20 @@ impl SnowflakeJniClient {
         Ok(())
     }
 
-    pub async fn execute_drop_legacy_pipe(&self) -> Result<()> {
-        // Older upsert sinks created this pipe and refreshed it from a local timer. Remove it
-        // before starting the task so no asynchronous Snowpipe load can race with MERGE/DELETE.
+    pub async fn execute_refresh_legacy_pipe(&self) -> Result<()> {
+        // New upsert writers use a sibling stage prefix, so the legacy pipe cannot see their files.
+        // Refresh the old pipe once to enqueue files written immediately before the upgrade, and
+        // retain the pipe so its load history and any in-flight work remain intact.
         if self.snowflake_task_context.task_name.is_some()
             && self.snowflake_task_context.stage.is_some()
         {
             let pipe_name = format!("{}_pipe", self.snowflake_task_context.target_table_name);
-            let drop_pipe_sql = build_drop_pipe_sql(
+            let sql = build_refresh_pipe_if_exists_sql(
                 &self.snowflake_task_context.database,
                 &self.snowflake_task_context.schema_name,
                 &pipe_name,
             );
-            self.jdbc_client
-                .execute_sql_sync(vec![drop_pipe_sql])
-                .await?;
+            self.jdbc_client.execute_sql_sync(vec![sql]).await?;
         }
         Ok(())
     }
@@ -1082,7 +1108,7 @@ fn build_copy_into_sql(
     );
     let table_name = format!(r#""{}"."{}"."{}""#, database, schema, table_name);
     format!(
-        "COPY INTO {} FROM @{} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON');",
+        "COPY INTO {} FROM @{} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON') ON_ERROR = SKIP_FILE;",
         table_name, stage
     )
 }
@@ -1092,9 +1118,9 @@ fn build_flush_pipe_sql(database: &str, schema: &str, pipe_name: &str) -> String
     format!("ALTER PIPE {} REFRESH;", pipe_name,)
 }
 
-fn build_drop_pipe_sql(database: &str, schema: &str, pipe_name: &str) -> String {
+fn build_refresh_pipe_if_exists_sql(database: &str, schema: &str, pipe_name: &str) -> String {
     let pipe_name = format!(r#""{}"."{}"."{}""#, database, schema, pipe_name);
-    format!("DROP PIPE IF EXISTS {}", pipe_name)
+    format!("ALTER PIPE IF EXISTS {pipe_name} REFRESH")
 }
 
 fn build_alter_add_column_sql(
@@ -1153,6 +1179,7 @@ fn build_create_merge_into_task_sql(snowflake_task_context: &SnowflakeTaskContex
         database,
         schema_name,
         stage,
+        stage_path,
         ..
     } = snowflake_task_context;
     let full_task_name = format!(
@@ -1171,6 +1198,10 @@ fn build_create_merge_into_task_sql(snowflake_task_context: &SnowflakeTaskContex
         r#""{}"."{}"."{}""#,
         database, schema_name, target_table_name
     );
+    let full_batch_table_name = format!(
+        r#""{}"."{}"."{}""#,
+        database, schema_name, SNOWFLAKE_CDC_BATCH_TABLE
+    );
     let copy_into_sql = build_copy_into_sql(
         cdc_table_name.as_ref().unwrap(),
         database,
@@ -1178,7 +1209,9 @@ fn build_create_merge_into_task_sql(snowflake_task_context: &SnowflakeTaskContex
         stage
             .as_ref()
             .expect("stage is required for Snowflake upsert tasks"),
-        target_table_name,
+        stage_path
+            .as_ref()
+            .expect("stage path is required for Snowflake upsert tasks"),
     );
 
     let pk_names_str = pk_column_names
@@ -1216,6 +1249,20 @@ fn build_create_merge_into_task_sql(snowflake_task_context: &SnowflakeTaskContex
         .map(|name| format!(r#"source."{}""#, name))
         .collect::<Vec<String>>()
         .join(", ");
+    let cdc_batch_match_str = all_column_names
+        .as_ref()
+        .unwrap()
+        .iter()
+        .chain([__ROW_ID.to_owned(), __OP.to_owned()].iter())
+        .map(|name| {
+            format!(
+                r#"EQUAL_NULL({cdc_table}."{name}", {batch_table}."{name}")"#,
+                cdc_table = full_cdc_table_name,
+                batch_table = full_batch_table_name,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
     let row_id_ordering = format!(
         r#"TRY_TO_NUMBER(SPLIT_PART("{row_id}", '_', 1)) DESC NULLS LAST, TRY_TO_NUMBER(SPLIT_PART("{row_id}", '_', 2)) DESC NULLS LAST, TRY_TO_NUMBER(SPLIT_PART("{row_id}", '_', 3)) DESC NULLS LAST, "{row_id}" DESC"#,
         row_id = __ROW_ID,
@@ -1229,9 +1276,9 @@ fn build_create_merge_into_task_sql(snowflake_task_context: &SnowflakeTaskContex
         Some(format!("WAREHOUSE = {}", warehouse.as_ref().unwrap()))
     };
 
-    // Snowflake Scripting autocommits each statement. This sequence is safe because upsert writers
-    // can only stage files in S3, COPY INTO is the only CDC-table writer, and NO_OVERLAP prevents a
-    // second task run from inserting rows between MERGE and DELETE.
+    // Snowflake Scripting autocommits each statement. Snapshot the batch before MERGE so a
+    // concurrent legacy Snowpipe load cannot be deleted without first being processed. If a later
+    // statement fails, the source rows remain in the CDC table and the next run safely retries.
     format!(
         r#"CREATE OR REPLACE TASK {task_name}
 {compute_clause}
@@ -1241,12 +1288,15 @@ AS
 BEGIN
     {copy_into_sql}
 
+    CREATE OR REPLACE TEMPORARY TABLE {batch_table_name} AS
+    SELECT * FROM {cdc_table_name};
+
     MERGE INTO {target_table_name} AS target
     USING (
         SELECT *
         FROM (
             SELECT *, ROW_NUMBER() OVER (PARTITION BY {pk_names_str} ORDER BY {row_id_ordering}) AS dedupe_id
-            FROM {cdc_table_name}
+            FROM {batch_table_name}
         ) AS subquery
         WHERE dedupe_id = 1
     ) AS source
@@ -1255,7 +1305,11 @@ BEGIN
     WHEN MATCHED AND source."{snowflake_sink_op}" IN (1, 3) THEN UPDATE SET {all_column_names_set_str}
     WHEN NOT MATCHED AND source."{snowflake_sink_op}" IN (1, 3) THEN INSERT ({all_column_names_str}) VALUES ({all_column_names_insert_str});
 
-    DELETE FROM {cdc_table_name};
+    DELETE FROM {cdc_table_name}
+    USING {batch_table_name}
+    WHERE {cdc_batch_match_str};
+
+    DROP TABLE IF EXISTS {batch_table_name};
 END;"#,
         task_name = full_task_name,
         compute_clause = compute_clause
@@ -1264,6 +1318,7 @@ END;"#,
         writer_target_interval_seconds = writer_target_interval_seconds,
         copy_into_sql = copy_into_sql,
         cdc_table_name = full_cdc_table_name,
+        batch_table_name = full_batch_table_name,
         target_table_name = full_target_table_name,
         pk_names_str = pk_names_str,
         row_id_ordering = row_id_ordering,
@@ -1272,6 +1327,7 @@ END;"#,
         all_column_names_str = all_column_names_str,
         all_column_names_insert_str = all_column_names_insert_str,
         snowflake_sink_op = __OP,
+        cdc_batch_match_str = cdc_batch_match_str,
     )
 }
 
@@ -1443,6 +1499,7 @@ mod tests {
             schema_name: "test_schema".to_owned(),
             schema: Schema { fields: vec![] },
             stage: Some("RW_S3_STAGE".to_owned()),
+            stage_path: Some("test_target_table__rw_cdc_v2_1".to_owned()),
             pipe_name: None,
         };
         let task_sql = build_create_merge_into_task_sql(&snowflake_task_context);
@@ -1452,14 +1509,17 @@ SCHEDULE = '3600 SECONDS'
 OVERLAP_POLICY = NO_OVERLAP
 AS
 BEGIN
-    COPY INTO "test_db"."test_schema"."test_cdc_table" FROM @"test_db"."test_schema"."RW_S3_STAGE"/test_target_table/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON');
+    COPY INTO "test_db"."test_schema"."test_cdc_table" FROM @"test_db"."test_schema"."RW_S3_STAGE"/test_target_table__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON') ON_ERROR = SKIP_FILE;
+
+    CREATE OR REPLACE TEMPORARY TABLE "test_db"."test_schema"."rw_snowflake_sink_cdc_batch" AS
+    SELECT * FROM "test_db"."test_schema"."test_cdc_table";
 
     MERGE INTO "test_db"."test_schema"."test_target_table" AS target
     USING (
         SELECT *
         FROM (
             SELECT *, ROW_NUMBER() OVER (PARTITION BY "v1" ORDER BY TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 1)) DESC NULLS LAST, TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 2)) DESC NULLS LAST, TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 3)) DESC NULLS LAST, "__row_id" DESC) AS dedupe_id
-            FROM "test_db"."test_schema"."test_cdc_table"
+            FROM "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"
         ) AS subquery
         WHERE dedupe_id = 1
     ) AS source
@@ -1468,7 +1528,11 @@ BEGIN
     WHEN MATCHED AND source."__op" IN (1, 3) THEN UPDATE SET target."v1" = source."v1", target."v2" = source."v2"
     WHEN NOT MATCHED AND source."__op" IN (1, 3) THEN INSERT ("v1", "v2") VALUES (source."v1", source."v2");
 
-    DELETE FROM "test_db"."test_schema"."test_cdc_table";
+    DELETE FROM "test_db"."test_schema"."test_cdc_table"
+    USING "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"
+    WHERE EQUAL_NULL("test_db"."test_schema"."test_cdc_table"."v1", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."v1") AND EQUAL_NULL("test_db"."test_schema"."test_cdc_table"."v2", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."v2") AND EQUAL_NULL("test_db"."test_schema"."test_cdc_table"."__row_id", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."__row_id") AND EQUAL_NULL("test_db"."test_schema"."test_cdc_table"."__op", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."__op");
+
+    DROP TABLE IF EXISTS "test_db"."test_schema"."rw_snowflake_sink_cdc_batch";
 END;"#;
         assert_eq!(normalize_sql(&task_sql), normalize_sql(expected));
     }
@@ -1489,6 +1553,7 @@ END;"#;
             schema_name: "test_schema".to_owned(),
             schema: Schema { fields: vec![] },
             stage: Some("RW_S3_STAGE".to_owned()),
+            stage_path: Some("target_multi_pk__rw_cdc_v2_1".to_owned()),
             pipe_name: None,
         };
         let task_sql = build_create_merge_into_task_sql(&snowflake_task_context);
@@ -1498,14 +1563,17 @@ SCHEDULE = '300 SECONDS'
 OVERLAP_POLICY = NO_OVERLAP
 AS
 BEGIN
-    COPY INTO "test_db"."test_schema"."cdc_multi_pk" FROM @"test_db"."test_schema"."RW_S3_STAGE"/target_multi_pk/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON');
+    COPY INTO "test_db"."test_schema"."cdc_multi_pk" FROM @"test_db"."test_schema"."RW_S3_STAGE"/target_multi_pk__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON') ON_ERROR = SKIP_FILE;
+
+    CREATE OR REPLACE TEMPORARY TABLE "test_db"."test_schema"."rw_snowflake_sink_cdc_batch" AS
+    SELECT * FROM "test_db"."test_schema"."cdc_multi_pk";
 
     MERGE INTO "test_db"."test_schema"."target_multi_pk" AS target
     USING (
         SELECT *
         FROM (
             SELECT *, ROW_NUMBER() OVER (PARTITION BY "id1", "id2" ORDER BY TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 1)) DESC NULLS LAST, TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 2)) DESC NULLS LAST, TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 3)) DESC NULLS LAST, "__row_id" DESC) AS dedupe_id
-            FROM "test_db"."test_schema"."cdc_multi_pk"
+            FROM "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"
         ) AS subquery
         WHERE dedupe_id = 1
     ) AS source
@@ -1514,7 +1582,11 @@ BEGIN
     WHEN MATCHED AND source."__op" IN (1, 3) THEN UPDATE SET target."id1" = source."id1", target."id2" = source."id2", target."val" = source."val"
     WHEN NOT MATCHED AND source."__op" IN (1, 3) THEN INSERT ("id1", "id2", "val") VALUES (source."id1", source."id2", source."val");
 
-    DELETE FROM "test_db"."test_schema"."cdc_multi_pk";
+    DELETE FROM "test_db"."test_schema"."cdc_multi_pk"
+    USING "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"
+    WHERE EQUAL_NULL("test_db"."test_schema"."cdc_multi_pk"."id1", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."id1") AND EQUAL_NULL("test_db"."test_schema"."cdc_multi_pk"."id2", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."id2") AND EQUAL_NULL("test_db"."test_schema"."cdc_multi_pk"."val", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."val") AND EQUAL_NULL("test_db"."test_schema"."cdc_multi_pk"."__row_id", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."__row_id") AND EQUAL_NULL("test_db"."test_schema"."cdc_multi_pk"."__op", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."__op");
+
+    DROP TABLE IF EXISTS "test_db"."test_schema"."rw_snowflake_sink_cdc_batch";
 END;"#;
         assert_eq!(normalize_sql(&task_sql), normalize_sql(expected));
     }
@@ -1535,6 +1607,7 @@ END;"#;
             schema_name: "test_schema".to_owned(),
             schema: Schema { fields: vec![] },
             stage: Some("RW_S3_STAGE".to_owned()),
+            stage_path: Some("serverless_target_table__rw_cdc_v2_1".to_owned()),
             pipe_name: None,
         };
         let task_sql = build_create_merge_into_task_sql(&snowflake_task_context);
@@ -1544,14 +1617,17 @@ SCHEDULE = '120 SECONDS'
 OVERLAP_POLICY = NO_OVERLAP
 AS
 BEGIN
-    COPY INTO "test_db"."test_schema"."serverless_cdc_table" FROM @"test_db"."test_schema"."RW_S3_STAGE"/serverless_target_table/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON');
+    COPY INTO "test_db"."test_schema"."serverless_cdc_table" FROM @"test_db"."test_schema"."RW_S3_STAGE"/serverless_target_table__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON') ON_ERROR = SKIP_FILE;
+
+    CREATE OR REPLACE TEMPORARY TABLE "test_db"."test_schema"."rw_snowflake_sink_cdc_batch" AS
+    SELECT * FROM "test_db"."test_schema"."serverless_cdc_table";
 
     MERGE INTO "test_db"."test_schema"."serverless_target_table" AS target
     USING (
         SELECT *
         FROM (
             SELECT *, ROW_NUMBER() OVER (PARTITION BY "id" ORDER BY TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 1)) DESC NULLS LAST, TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 2)) DESC NULLS LAST, TRY_TO_NUMBER(SPLIT_PART("__row_id", '_', 3)) DESC NULLS LAST, "__row_id" DESC) AS dedupe_id
-            FROM "test_db"."test_schema"."serverless_cdc_table"
+            FROM "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"
         ) AS subquery
         WHERE dedupe_id = 1
     ) AS source
@@ -1560,7 +1636,11 @@ BEGIN
     WHEN MATCHED AND source."__op" IN (1, 3) THEN UPDATE SET target."id" = source."id", target."val" = source."val"
     WHEN NOT MATCHED AND source."__op" IN (1, 3) THEN INSERT ("id", "val") VALUES (source."id", source."val");
 
-    DELETE FROM "test_db"."test_schema"."serverless_cdc_table";
+    DELETE FROM "test_db"."test_schema"."serverless_cdc_table"
+    USING "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"
+    WHERE EQUAL_NULL("test_db"."test_schema"."serverless_cdc_table"."id", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."id") AND EQUAL_NULL("test_db"."test_schema"."serverless_cdc_table"."val", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."val") AND EQUAL_NULL("test_db"."test_schema"."serverless_cdc_table"."__row_id", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."__row_id") AND EQUAL_NULL("test_db"."test_schema"."serverless_cdc_table"."__op", "test_db"."test_schema"."rw_snowflake_sink_cdc_batch"."__op");
+
+    DROP TABLE IF EXISTS "test_db"."test_schema"."rw_snowflake_sink_cdc_batch";
 END;"#;
         assert_eq!(normalize_sql(&task_sql), normalize_sql(expected));
     }
@@ -1578,6 +1658,17 @@ END;"#;
         assert!(
             sql.contains(r#"FROM @"test_db"."test_schema"."RW_S3_STAGE"/reservations/ "#),
             "unexpected pipe sql: {sql}"
+        );
+        assert!(sql.contains("ON_ERROR = SKIP_FILE"));
+        assert!(!sql.contains("PURGE = TRUE"));
+    }
+
+    #[test]
+    fn test_refresh_legacy_pipe_without_replacing_its_load_history() {
+        let sql = build_refresh_pipe_if_exists_sql("test_db", "test_schema", "reservations_pipe");
+        assert_eq!(
+            sql,
+            r#"ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" REFRESH"#
         );
     }
 

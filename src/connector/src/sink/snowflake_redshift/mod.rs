@@ -171,7 +171,7 @@ pub struct SnowflakeRedshiftSinkS3Writer {
     s3_operator: Operator,
     augmented_row: AugmentedRow,
     opendal_writer_path: Option<(opendal::Writer, String)>,
-    target_table_name: String,
+    staging_path: String,
 }
 
 impl SnowflakeRedshiftSinkS3Writer {
@@ -180,7 +180,7 @@ impl SnowflakeRedshiftSinkS3Writer {
         schema: Schema,
         actor_id: Option<u32>,
         is_append_only: bool,
-        target_table_name: String,
+        staging_path: String,
     ) -> Result<Self> {
         let s3_operator = FileSink::<S3Sink>::new_s3_sink(&s3_config)?;
         Ok(Self {
@@ -188,7 +188,7 @@ impl SnowflakeRedshiftSinkS3Writer {
             s3_operator,
             opendal_writer_path: None,
             augmented_row: AugmentedRow::new(0, actor_id, is_append_only, schema),
-            target_table_name,
+            staging_path,
         })
     }
 
@@ -203,7 +203,7 @@ impl SnowflakeRedshiftSinkS3Writer {
                 &self.s3_config,
                 &self.s3_operator,
                 None,
-                &self.target_table_name,
+                &self.staging_path,
             )
             .await?;
             self.opendal_writer_path = Some(opendal_writer_path);
