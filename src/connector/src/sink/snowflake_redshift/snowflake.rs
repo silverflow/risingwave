@@ -50,9 +50,10 @@ use crate::sink::{
 
 pub const SNOWFLAKE_SINK_V2: &str = "snowflake_v2";
 
-const SNOWFLAKE_CDC_BATCH_TABLE: &str = "rw_snowflake_sink_cdc_batch";
+const SNOWFLAKE_CDC_BATCH_TABLE_PREFIX: &str = "rw_snowflake_sink_cdc_batch";
 const SNOWFLAKE_CDC_STAGE_SUFFIX: &str = "__rw_cdc_v2";
 const SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS: u32 = 60;
+const SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS: u32 = 600;
 
 const AUTH_METHOD_PASSWORD: &str = "password";
 const AUTH_METHOD_KEY_PAIR_FILE: &str = "key_pair_file";
@@ -68,6 +69,10 @@ fn build_snowflake_cdc_stage_path(target_table_name: &str, sink_id: SinkId) -> S
         "{target_table_name}{SNOWFLAKE_CDC_STAGE_SUFFIX}_{}",
         sink_id.as_raw_id()
     )
+}
+
+fn build_snowflake_cdc_batch_table_name(sink_id: u32) -> String {
+    format!("{SNOWFLAKE_CDC_BATCH_TABLE_PREFIX}_{sink_id}")
 }
 
 #[serde_as]
@@ -394,6 +399,7 @@ impl SnowflakeV2Config {
             database,
             schema_name,
             schema: schema.clone(),
+            sink_id: sink_id.as_raw_id(),
             ..Default::default()
         };
 
@@ -421,6 +427,12 @@ impl SnowflakeV2Config {
                 .ok_or(SinkError::Config(anyhow!(
                     "intermediate.table.name is required"
                 )))?;
+            let batch_table_name = build_snowflake_cdc_batch_table_name(snowflake_task_ctx.sink_id);
+            if target_table_name == batch_table_name || cdc_table_name == batch_table_name {
+                return Err(SinkError::Config(anyhow!(
+                    "Snowflake target and intermediate table names must not use RisingWave's internal batch table name `{batch_table_name}`"
+                )));
+            }
             snowflake_task_ctx.cdc_table_name = Some(cdc_table_name.clone());
             snowflake_task_ctx.writer_target_interval_seconds = self.writer_target_interval_seconds;
             snowflake_task_ctx.task_serverless = self.task_serverless;
@@ -696,6 +708,7 @@ pub struct SnowflakeTaskContext {
     pub database: String,
     pub schema_name: String,
     pub schema: Schema,
+    pub sink_id: u32,
 
     // only upsert
     pub task_name: Option<String>,
@@ -795,7 +808,7 @@ impl SinglePhaseCommitCoordinator for SnowflakeSinkCommitter {
         if let Some(client) = &self.client {
             // Todo: move this to validate
             client.execute_quiesce_merge_into_task().await?;
-            client.execute_refresh_legacy_pipe().await?;
+            client.execute_drain_legacy_pipe().await?;
             client.execute_create_pipe().await?;
             client.execute_create_merge_into_task().await?;
         }
@@ -997,20 +1010,19 @@ impl SnowflakeJniClient {
         Ok(())
     }
 
-    pub async fn execute_refresh_legacy_pipe(&self) -> Result<()> {
+    pub async fn execute_drain_legacy_pipe(&self) -> Result<()> {
         // New upsert writers use a sibling stage prefix, so the legacy pipe cannot see their files.
-        // Refresh the old pipe once to enqueue files written immediately before the upgrade, and
-        // retain the pipe so its load history and any in-flight work remain intact.
+        // Drain and pause the old pipe before starting the new task. This makes every queued legacy
+        // row visible to the first snapshot and prevents a delayed legacy row from overwriting a
+        // newer row in a later task run. An empty, paused pipe marks a completed handoff and is not
+        // resumed on later coordinator restarts. Snowflake refresh only discovers files staged in
+        // the preceding seven days, so older unqueued files must be reconciled before upgrading.
         if self.snowflake_task_context.task_name.is_some()
             && self.snowflake_task_context.stage.is_some()
         {
-            let pipe_name = format!("{}_pipe", self.snowflake_task_context.target_table_name);
-            let sql = build_refresh_pipe_if_exists_sql(
-                &self.snowflake_task_context.database,
-                &self.snowflake_task_context.schema_name,
-                &pipe_name,
-            );
-            self.jdbc_client.execute_sql_sync(vec![sql]).await?;
+            self.jdbc_client
+                .execute_sql_sync(build_drain_legacy_pipe_sqls(&self.snowflake_task_context))
+                .await?;
         }
         Ok(())
     }
@@ -1118,8 +1130,11 @@ fn build_copy_into_sql(
         database, schema, stage, target_table_name
     );
     let table_name = format!(r#""{}"."{}"."{}""#, database, schema, table_name);
+    // Do not override ON_ERROR here. Snowpipe defaults to SKIP_FILE, preserving append-only sink
+    // behavior, while bulk COPY defaults to ABORT_STATEMENT so an invalid CDC file fails the task
+    // and remains available for operator recovery instead of being silently skipped.
     format!(
-        "COPY INTO {} FROM @{} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON') ON_ERROR = SKIP_FILE;",
+        "COPY INTO {} FROM @{} MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON');",
         table_name, stage
     )
 }
@@ -1129,9 +1144,83 @@ fn build_flush_pipe_sql(database: &str, schema: &str, pipe_name: &str) -> String
     format!("ALTER PIPE {} REFRESH;", pipe_name,)
 }
 
-fn build_refresh_pipe_if_exists_sql(database: &str, schema: &str, pipe_name: &str) -> String {
-    let pipe_name = format!(r#""{}"."{}"."{}""#, database, schema, pipe_name);
-    format!("ALTER PIPE IF EXISTS {pipe_name} REFRESH")
+fn build_drain_legacy_pipe_sqls(snowflake_task_context: &SnowflakeTaskContext) -> Vec<String> {
+    let SnowflakeTaskContext {
+        target_table_name,
+        database,
+        schema_name,
+        ..
+    } = snowflake_task_context;
+    let pipe_name = format!("{target_table_name}_pipe");
+    let full_pipe_name = format!(r#""{}"."{}"."{}""#, database, schema_name, pipe_name);
+    let full_pipe_name_literal = full_pipe_name.replace('\'', "''");
+    let timeout = SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS;
+
+    let drain_pipe_sql = format!(
+        r#"EXECUTE IMMEDIATE $$
+DECLARE
+    pipe_drain_timeout EXCEPTION (-20002, 'Timed out waiting for the legacy RisingWave Snowflake sink pipe to drain.');
+    pipe_pause_timeout EXCEPTION (-20003, 'Timed out waiting for the legacy RisingWave Snowflake sink pipe to pause.');
+    invalid_pipe_state EXCEPTION (-20004, 'The legacy RisingWave Snowflake sink pipe must be running before the first upgrade handoff.');
+    pipe_status VARIANT;
+    execution_state STRING;
+    pending_file_count NUMBER;
+    attempts NUMBER DEFAULT 0;
+BEGIN
+    pipe_status := PARSE_JSON(SYSTEM$PIPE_STATUS('{full_pipe_name_literal}'));
+    execution_state := GET(pipe_status, 'executionState')::STRING;
+    pending_file_count := COALESCE(GET(pipe_status, 'pendingFileCount')::NUMBER, 0);
+    IF (execution_state = 'STOPPED_MISSING_PIPE') THEN
+        RETURN 'Legacy pipe does not exist';
+    END IF;
+    IF (execution_state = 'PAUSED' AND pending_file_count = 0) THEN
+        RETURN 'Legacy pipe is already drained and paused';
+    END IF;
+    IF (execution_state != 'RUNNING') THEN
+        RAISE invalid_pipe_state;
+    END IF;
+
+    EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} REFRESH';
+
+    attempts := 0;
+    WHILE (attempts <= {timeout}) DO
+        pipe_status := PARSE_JSON(SYSTEM$PIPE_STATUS('{full_pipe_name_literal}'));
+        execution_state := GET(pipe_status, 'executionState')::STRING;
+        pending_file_count := COALESCE(GET(pipe_status, 'pendingFileCount')::NUMBER, 0);
+        IF (execution_state != 'RUNNING') THEN
+            RAISE invalid_pipe_state;
+        END IF;
+        IF (pending_file_count = 0) THEN
+            BREAK;
+        END IF;
+        IF (attempts = {timeout}) THEN
+            RAISE pipe_drain_timeout;
+        END IF;
+        CALL SYSTEM$WAIT(1, 'SECONDS');
+        attempts := attempts + 1;
+    END WHILE;
+
+    EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} SET PIPE_EXECUTION_PAUSED = TRUE';
+
+    attempts := 0;
+    WHILE (attempts <= {timeout}) DO
+        pipe_status := PARSE_JSON(SYSTEM$PIPE_STATUS('{full_pipe_name_literal}'));
+        execution_state := GET(pipe_status, 'executionState')::STRING;
+        pending_file_count := COALESCE(GET(pipe_status, 'pendingFileCount')::NUMBER, 0);
+        IF (execution_state = 'PAUSED' AND pending_file_count = 0) THEN
+            RETURN 'Legacy pipe is drained and paused';
+        END IF;
+        IF (attempts = {timeout}) THEN
+            RAISE pipe_pause_timeout;
+        END IF;
+        CALL SYSTEM$WAIT(1, 'SECONDS');
+        attempts := attempts + 1;
+    END WHILE;
+END;
+$$"#
+    );
+
+    vec![drain_pipe_sql]
 }
 
 fn build_alter_add_column_sql(
@@ -1243,6 +1332,7 @@ fn build_create_merge_into_task_sql(snowflake_task_context: &SnowflakeTaskContex
         schema_name,
         stage,
         stage_path,
+        sink_id,
         ..
     } = snowflake_task_context;
     let full_task_name = format!(
@@ -1261,10 +1351,9 @@ fn build_create_merge_into_task_sql(snowflake_task_context: &SnowflakeTaskContex
         r#""{}"."{}"."{}""#,
         database, schema_name, target_table_name
     );
-    let full_batch_table_name = format!(
-        r#""{}"."{}"."{}""#,
-        database, schema_name, SNOWFLAKE_CDC_BATCH_TABLE
-    );
+    let batch_table_name = build_snowflake_cdc_batch_table_name(*sink_id);
+    let full_batch_table_name =
+        format!(r#""{}"."{}"."{}""#, database, schema_name, batch_table_name);
     let copy_into_sql = build_copy_into_sql(
         cdc_table_name.as_ref().unwrap(),
         database,
@@ -1339,9 +1428,9 @@ fn build_create_merge_into_task_sql(snowflake_task_context: &SnowflakeTaskContex
         Some(format!("WAREHOUSE = {}", warehouse.as_ref().unwrap()))
     };
 
-    // Snowflake Scripting autocommits each statement. Snapshot the batch before MERGE so a
-    // concurrent legacy Snowpipe load cannot be deleted without first being processed. If a later
-    // statement fails, the source rows remain in the CDC table and the next run safely retries.
+    // Snowflake Scripting autocommits each statement. Snapshot the batch before MERGE so cleanup
+    // removes exactly the rows that were processed. If a later statement fails, the source rows
+    // remain in the CDC table and the next run safely retries.
     format!(
         r#"CREATE OR REPLACE TASK {task_name}
 {compute_clause}
@@ -1561,6 +1650,7 @@ mod tests {
             database: "test_db".to_owned(),
             schema_name: "test_schema".to_owned(),
             schema: Schema { fields: vec![] },
+            sink_id: 1,
             stage: Some("RW_S3_STAGE".to_owned()),
             stage_path: Some("test_target_table__rw_cdc_v2_1".to_owned()),
             pipe_name: None,
@@ -1572,7 +1662,7 @@ SCHEDULE = '3600 SECONDS'
 OVERLAP_POLICY = NO_OVERLAP
 AS
 BEGIN
-    COPY INTO "test_db"."test_schema"."test_cdc_table" FROM @"test_db"."test_schema"."RW_S3_STAGE"/test_target_table__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON') ON_ERROR = SKIP_FILE;
+    COPY INTO "test_db"."test_schema"."test_cdc_table" FROM @"test_db"."test_schema"."RW_S3_STAGE"/test_target_table__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON');
 
     CREATE OR REPLACE TEMPORARY TABLE "test_db"."test_schema"."rw_snowflake_sink_cdc_batch" AS
     SELECT * FROM "test_db"."test_schema"."test_cdc_table";
@@ -1597,7 +1687,11 @@ BEGIN
 
     DROP TABLE IF EXISTS "test_db"."test_schema"."rw_snowflake_sink_cdc_batch";
 END;"#;
-        assert_eq!(normalize_sql(&task_sql), normalize_sql(expected));
+        let expected = expected.replace(
+            SNOWFLAKE_CDC_BATCH_TABLE_PREFIX,
+            &build_snowflake_cdc_batch_table_name(1),
+        );
+        assert_eq!(normalize_sql(&task_sql), normalize_sql(&expected));
     }
 
     #[test]
@@ -1615,6 +1709,7 @@ END;"#;
             database: "test_db".to_owned(),
             schema_name: "test_schema".to_owned(),
             schema: Schema { fields: vec![] },
+            sink_id: 1,
             stage: Some("RW_S3_STAGE".to_owned()),
             stage_path: Some("target_multi_pk__rw_cdc_v2_1".to_owned()),
             pipe_name: None,
@@ -1626,7 +1721,7 @@ SCHEDULE = '300 SECONDS'
 OVERLAP_POLICY = NO_OVERLAP
 AS
 BEGIN
-    COPY INTO "test_db"."test_schema"."cdc_multi_pk" FROM @"test_db"."test_schema"."RW_S3_STAGE"/target_multi_pk__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON') ON_ERROR = SKIP_FILE;
+    COPY INTO "test_db"."test_schema"."cdc_multi_pk" FROM @"test_db"."test_schema"."RW_S3_STAGE"/target_multi_pk__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON');
 
     CREATE OR REPLACE TEMPORARY TABLE "test_db"."test_schema"."rw_snowflake_sink_cdc_batch" AS
     SELECT * FROM "test_db"."test_schema"."cdc_multi_pk";
@@ -1651,7 +1746,11 @@ BEGIN
 
     DROP TABLE IF EXISTS "test_db"."test_schema"."rw_snowflake_sink_cdc_batch";
 END;"#;
-        assert_eq!(normalize_sql(&task_sql), normalize_sql(expected));
+        let expected = expected.replace(
+            SNOWFLAKE_CDC_BATCH_TABLE_PREFIX,
+            &build_snowflake_cdc_batch_table_name(1),
+        );
+        assert_eq!(normalize_sql(&task_sql), normalize_sql(&expected));
     }
 
     #[test]
@@ -1669,6 +1768,7 @@ END;"#;
             database: "test_db".to_owned(),
             schema_name: "test_schema".to_owned(),
             schema: Schema { fields: vec![] },
+            sink_id: 1,
             stage: Some("RW_S3_STAGE".to_owned()),
             stage_path: Some("serverless_target_table__rw_cdc_v2_1".to_owned()),
             pipe_name: None,
@@ -1680,7 +1780,7 @@ SCHEDULE = '120 SECONDS'
 OVERLAP_POLICY = NO_OVERLAP
 AS
 BEGIN
-    COPY INTO "test_db"."test_schema"."serverless_cdc_table" FROM @"test_db"."test_schema"."RW_S3_STAGE"/serverless_target_table__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON') ON_ERROR = SKIP_FILE;
+    COPY INTO "test_db"."test_schema"."serverless_cdc_table" FROM @"test_db"."test_schema"."RW_S3_STAGE"/serverless_target_table__rw_cdc_v2_1/ MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE FILE_FORMAT = (TYPE = 'JSON');
 
     CREATE OR REPLACE TEMPORARY TABLE "test_db"."test_schema"."rw_snowflake_sink_cdc_batch" AS
     SELECT * FROM "test_db"."test_schema"."serverless_cdc_table";
@@ -1705,7 +1805,11 @@ BEGIN
 
     DROP TABLE IF EXISTS "test_db"."test_schema"."rw_snowflake_sink_cdc_batch";
 END;"#;
-        assert_eq!(normalize_sql(&task_sql), normalize_sql(expected));
+        let expected = expected.replace(
+            SNOWFLAKE_CDC_BATCH_TABLE_PREFIX,
+            &build_snowflake_cdc_batch_table_name(1),
+        );
+        assert_eq!(normalize_sql(&task_sql), normalize_sql(&expected));
     }
 
     #[test]
@@ -1722,16 +1826,51 @@ END;"#;
             sql.contains(r#"FROM @"test_db"."test_schema"."RW_S3_STAGE"/reservations/ "#),
             "unexpected pipe sql: {sql}"
         );
-        assert!(sql.contains("ON_ERROR = SKIP_FILE"));
+        assert!(!sql.contains("ON_ERROR"));
         assert!(!sql.contains("PURGE = TRUE"));
     }
 
     #[test]
-    fn test_refresh_legacy_pipe_without_replacing_its_load_history() {
-        let sql = build_refresh_pipe_if_exists_sql("test_db", "test_schema", "reservations_pipe");
+    fn test_drain_and_pause_legacy_pipe_without_replacing_its_load_history() {
+        let context = SnowflakeTaskContext {
+            target_table_name: "reservations".to_owned(),
+            database: "test_db".to_owned(),
+            schema_name: "test_schema".to_owned(),
+            ..Default::default()
+        };
+        let sqls = build_drain_legacy_pipe_sqls(&context);
+
+        assert_eq!(sqls.len(), 1);
+        let drain_sql = normalize_sql(&sqls[0]);
+        assert!(drain_sql.contains(
+            r#"PARSE_JSON(SYSTEM$PIPE_STATUS('"test_db"."test_schema"."reservations_pipe"'))"#
+        ));
+        assert!(drain_sql.contains("execution_state = 'STOPPED_MISSING_PIPE'"));
+        assert!(drain_sql.contains("execution_state != 'RUNNING'"));
+        assert!(drain_sql.contains("pending_file_count = 0"));
+        assert!(drain_sql.contains("execution_state = 'PAUSED' AND pending_file_count = 0"));
+        assert!(drain_sql.contains(
+            r#"EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" REFRESH'"#
+        ));
+        assert!(drain_sql.contains(
+            r#"EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" SET PIPE_EXECUTION_PAUSED = TRUE'"#
+        ));
+        let refresh_position = drain_sql.find("reservations_pipe\" REFRESH").unwrap();
+        let pause_position = drain_sql
+            .find("reservations_pipe\" SET PIPE_EXECUTION_PAUSED = TRUE")
+            .unwrap();
+        assert!(refresh_position < pause_position);
+        assert!(drain_sql.contains(&format!(
+            "IF (attempts = {}) THEN",
+            SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS
+        )));
+    }
+
+    #[test]
+    fn test_cdc_batch_table_name_is_sink_specific() {
         assert_eq!(
-            sql,
-            r#"ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" REFRESH"#
+            build_snowflake_cdc_batch_table_name(42),
+            "rw_snowflake_sink_cdc_batch_42"
         );
     }
 
