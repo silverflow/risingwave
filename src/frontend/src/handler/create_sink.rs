@@ -27,14 +27,14 @@ use risingwave_common::array::arrow::arrow_schema_iceberg::DataType as ArrowData
 use risingwave_common::bail;
 use risingwave_common::catalog::{
     ColumnCatalog, ICEBERG_SINK_PREFIX, ObjectId, RISINGWAVE_ICEBERG_ROW_ID, ROW_ID_COLUMN_NAME,
-    Schema, SecretId,
+    Schema,
 };
 use risingwave_common::license::Feature;
 use risingwave_common::secret::LocalSecretManager;
 use risingwave_common::system_param::reader::SystemParamsRead;
 use risingwave_common::types::{DataType, Timestamptz};
 use risingwave_common::util::epoch::Epoch;
-use risingwave_connector::sink::catalog::{SinkCatalog, SinkFormatDesc, SinkId};
+use risingwave_connector::sink::catalog::{SinkCatalog, SinkFormatDesc};
 use risingwave_connector::sink::file_sink::s3::SnowflakeSink;
 use risingwave_connector::sink::iceberg::{ICEBERG_SINK, IcebergConfig};
 use risingwave_connector::sink::kafka::KAFKA_SINK;
@@ -49,7 +49,6 @@ use risingwave_connector::{
     SINK_TARGET_TABLE_NAME, WithPropertiesExt,
 };
 use risingwave_pb::catalog::connection_params::PbConnectionType;
-use risingwave_pb::secret::PbSecretRef;
 use risingwave_pb::telemetry::TelemetryDatabaseObject;
 use risingwave_sqlparser::ast::{
     CreateSink, CreateSinkStatement, EmitMode, Encode, ExplainOptions, Format, FormatEncodeOptions,
@@ -763,17 +762,6 @@ async fn create_sink_or_replace(
             }
         }
 
-        let ignored_sink_id = match &mode {
-            SinkCreateMode::Create { .. } => None,
-            SinkCreateMode::Replace { original_sink } => Some(original_sink.id),
-        };
-        ensure_snowflake_target_has_compatible_owner(
-            session.as_ref(),
-            &sink.properties,
-            &sink.secret_refs,
-            ignored_sink_id,
-        )?;
-
         let backfill_order =
             plan_backfill_order(session.as_ref(), backfill_order_strategy, plan.clone())?;
         let graph =
@@ -857,86 +845,6 @@ fn is_snowflake_s3_upsert_sink(properties: &BTreeMap<String, String>) -> bool {
         && !properties
             .get("with_s3")
             .is_some_and(|with_s3| with_s3.eq_ignore_ascii_case("false"))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnowflakeJdbcUrl<'a> {
-    Value(&'a str),
-    Secret(SecretId),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnowflakeS3Target<'a> {
-    jdbc_url: SnowflakeJdbcUrl<'a>,
-    database: &'a str,
-    schema: &'a str,
-    table: &'a str,
-}
-
-fn snowflake_s3_target<'a>(
-    properties: &'a BTreeMap<String, String>,
-    secret_refs: &'a BTreeMap<String, PbSecretRef>,
-) -> Option<SnowflakeS3Target<'a>> {
-    let is_snowflake_s3 = properties
-        .get(CONNECTOR_TYPE_KEY)
-        .is_some_and(|connector| connector.eq_ignore_ascii_case(SnowflakeV2Sink::SINK_NAME))
-        && !properties
-            .get("with_s3")
-            .is_some_and(|with_s3| with_s3.eq_ignore_ascii_case("false"));
-    let jdbc_url = properties
-        .get("jdbc.url")
-        .map(|url| SnowflakeJdbcUrl::Value(url.as_str()))
-        .or_else(|| {
-            secret_refs
-                .get("jdbc.url")
-                .map(|secret_ref| SnowflakeJdbcUrl::Secret(secret_ref.secret_id))
-        })?;
-    is_snowflake_s3.then_some(SnowflakeS3Target {
-        jdbc_url,
-        database: properties.get("database")?.as_str(),
-        schema: properties.get("schema")?.as_str(),
-        table: properties.get(SINK_TARGET_TABLE_NAME)?.as_str(),
-    })
-}
-
-fn ensure_snowflake_target_has_compatible_owner(
-    session: &SessionImpl,
-    properties: &BTreeMap<String, String>,
-    secret_refs: &BTreeMap<String, PbSecretRef>,
-    ignored_sink_id: Option<SinkId>,
-) -> Result<()> {
-    let Some(target) = snowflake_s3_target(properties, secret_refs) else {
-        return Ok(());
-    };
-    let new_sink_is_upsert = is_snowflake_s3_upsert_sink(properties);
-
-    let reader = session.env().catalog_reader().read_guard();
-    for database in reader.iter_databases() {
-        for schema in database.iter_schemas() {
-            for existing_sink in schema.iter_sink() {
-                if ignored_sink_id == Some(existing_sink.id) {
-                    continue;
-                }
-                if snowflake_s3_target(&existing_sink.properties, &existing_sink.secret_refs)
-                    == Some(target)
-                    && (new_sink_is_upsert
-                        || is_snowflake_s3_upsert_sink(&existing_sink.properties))
-                {
-                    return Err(ErrorCode::NotSupported(
-                        format!(
-                            "Snowflake target is already used by sink {}.{}.{} and cannot have multiple writers when an upsert sink is involved",
-                            database.name,
-                            schema.name(),
-                            existing_sink.name
-                        ),
-                        "use a different Snowflake target table".to_owned(),
-                    )
-                    .into());
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn prepare_replace_sink(
@@ -1324,9 +1232,8 @@ pub mod tests {
 
     use risingwave_common::catalog::{CreateType, DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME};
     use risingwave_common::config::FrontendConfig;
-    use risingwave_pb::secret::PbSecretRef;
 
-    use super::{is_snowflake_s3_upsert_sink, snowflake_s3_target};
+    use super::is_snowflake_s3_upsert_sink;
     use crate::catalog::root_catalog::SchemaPath;
     use crate::test_utils::{LocalFrontend, PROTO_FILE_DATA, create_proto_file};
 
@@ -1348,57 +1255,6 @@ pub mod tests {
         properties.insert("type".to_owned(), "upsert".to_owned());
         properties.insert("connector".to_owned(), "kafka".to_owned());
         assert!(!is_snowflake_s3_upsert_sink(&properties));
-    }
-
-    #[test]
-    fn test_snowflake_s3_target_ownership_key() {
-        let properties = BTreeMap::from([
-            ("connector".to_owned(), "snowflake_v2".to_owned()),
-            ("type".to_owned(), "upsert".to_owned()),
-            ("jdbc.url".to_owned(), "jdbc:snowflake://account".to_owned()),
-            ("database".to_owned(), "db".to_owned()),
-            ("schema".to_owned(), "schema".to_owned()),
-            ("intermediate.table.name".to_owned(), "cdc".to_owned()),
-            ("table.name".to_owned(), "target".to_owned()),
-        ]);
-        let same_destination = properties.clone();
-        let secret_refs = BTreeMap::new();
-        assert_eq!(
-            snowflake_s3_target(&properties, &secret_refs),
-            snowflake_s3_target(&same_destination, &secret_refs)
-        );
-
-        let mut different_cdc_table = properties.clone();
-        different_cdc_table.insert("intermediate.table.name".to_owned(), "other_cdc".to_owned());
-        assert_eq!(
-            snowflake_s3_target(&properties, &secret_refs),
-            snowflake_s3_target(&different_cdc_table, &secret_refs)
-        );
-
-        let mut different_target = properties.clone();
-        different_target.insert("table.name".to_owned(), "other_target".to_owned());
-        assert_ne!(
-            snowflake_s3_target(&properties, &secret_refs),
-            snowflake_s3_target(&different_target, &secret_refs)
-        );
-
-        let mut append_only = properties;
-        append_only.insert("type".to_owned(), "append-only".to_owned());
-        assert_eq!(
-            snowflake_s3_target(&append_only, &secret_refs),
-            snowflake_s3_target(&same_destination, &secret_refs)
-        );
-
-        let mut secret_url_properties = same_destination;
-        secret_url_properties.remove("jdbc.url");
-        let secret_refs = BTreeMap::from([(
-            "jdbc.url".to_owned(),
-            PbSecretRef {
-                secret_id: 7.into(),
-                ..Default::default()
-            },
-        )]);
-        assert!(snowflake_s3_target(&secret_url_properties, &secret_refs).is_some());
     }
 
     #[tokio::test]

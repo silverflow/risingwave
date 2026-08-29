@@ -58,6 +58,9 @@ const SNOWFLAKE_CDC_TASK_PREFIX: &str = "rw_snowflake_sink_cdc_task";
 const SNOWFLAKE_MAX_IDENTIFIER_LENGTH: usize = 255;
 const SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS: u32 = 60;
 const SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS: u32 = 600;
+const SNOWFLAKE_LEGACY_PIPE_REFRESH_SUBMITTED_MARKER: &str =
+    "RW_SNOWFLAKE_CDC_HANDOFF_V2_REFRESH_SUBMITTED";
+const SNOWFLAKE_LEGACY_PIPE_HANDOFF_COMPLETE_MARKER: &str = "RW_SNOWFLAKE_CDC_HANDOFF_V2_COMPLETE";
 
 const AUTH_METHOD_PASSWORD: &str = "password";
 const AUTH_METHOD_KEY_PAIR_FILE: &str = "key_pair_file";
@@ -90,13 +93,22 @@ fn build_legacy_snowflake_merge_task_name(
     (task_name.chars().count() <= SNOWFLAKE_MAX_IDENTIFIER_LENGTH).then_some(task_name)
 }
 
-fn build_snowflake_merge_task_name(target_table_name: &str) -> String {
-    // The task is destination-scoped so recovery and drop/recreate always quiesce the same durable
-    // Snowflake object. Frontend validation prevents multiple active sinks from sharing the target.
-    // Hash user-provided names to keep the generated identifier well below Snowflake's limit.
+fn build_snowflake_merge_task_name(
+    cdc_table_name: &str,
+    target_table_name: &str,
+    sink_id: u32,
+) -> String {
+    // Keep the task sink-specific so independently created sinks cannot replace each other's
+    // durable Snowflake objects. Hash user-provided names to keep the generated identifier well
+    // below Snowflake's limit while retaining the sink ID for operator diagnostics.
     let mut hasher = XxHash64Builder.build_hasher();
+    hasher.write(cdc_table_name.as_bytes());
+    hasher.write_u8(0);
     hasher.write(target_table_name.as_bytes());
-    format!("{SNOWFLAKE_CDC_TASK_PREFIX}_{:016x}", hasher.finish())
+    format!(
+        "{SNOWFLAKE_CDC_TASK_PREFIX}_{sink_id}_{:016x}",
+        hasher.finish()
+    )
 }
 
 #[serde_as]
@@ -493,8 +505,11 @@ impl SnowflakeV2Config {
                     .map(|field| field.name.clone())
                     .collect(),
             );
-            snowflake_task_ctx.task_name =
-                Some(build_snowflake_merge_task_name(&target_table_name));
+            snowflake_task_ctx.task_name = Some(build_snowflake_merge_task_name(
+                &cdc_table_name,
+                &target_table_name,
+                snowflake_task_ctx.sink_id,
+            ));
         }
         Ok(Some((snowflake_task_ctx, client)))
     }
@@ -1228,12 +1243,14 @@ fn build_drain_legacy_pipe_sqls(snowflake_task_context: &SnowflakeTaskContext) -
         database,
         schema_name,
         stage,
-        stage_path,
         ..
     } = snowflake_task_context;
     let pipe_name = format!("{target_table_name}_pipe");
     let full_pipe_name = format!(r#""{}"."{}"."{}""#, database, schema_name, pipe_name);
     let full_pipe_name_literal = full_pipe_name.replace('\'', "''");
+    let database_identifier = format!(r#""{}""#, database);
+    let schema_name_literal = schema_name.replace('\'', "''");
+    let pipe_name_literal = pipe_name.replace('\'', "''");
     let full_cdc_table_name = build_full_table_name(
         database,
         schema_name,
@@ -1251,19 +1268,9 @@ fn build_drain_legacy_pipe_sqls(snowflake_task_context: &SnowflakeTaskContext) -
             .expect("stage is required for legacy pipe handoff")
     );
     let legacy_stage_path_literal = legacy_stage_path.replace('\'', "''");
-    let current_stage_path = format!(
-        r#"@"{}"."{}"."{}"/{}/"#,
-        database,
-        schema_name,
-        stage
-            .as_deref()
-            .expect("stage is required for legacy pipe handoff"),
-        stage_path
-            .as_deref()
-            .expect("stage path is required for legacy pipe handoff")
-    );
-    let current_stage_path_literal = current_stage_path.replace('\'', "''");
     let timeout = SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS;
+    let refresh_submitted_marker = SNOWFLAKE_LEGACY_PIPE_REFRESH_SUBMITTED_MARKER;
+    let handoff_complete_marker = SNOWFLAKE_LEGACY_PIPE_HANDOFF_COMPLETE_MARKER;
 
     let drain_pipe_sql = format!(
         r#"EXECUTE IMMEDIATE $$
@@ -1274,9 +1281,12 @@ DECLARE
     unexpected_pipe_definition EXCEPTION (-20005, 'The existing Snowflake pipe is not the legacy pipe owned by this RisingWave upsert sink.');
     pipe_status VARIANT;
     pipe_definition STRING;
+    pipe_comment STRING;
     execution_state STRING;
     pending_file_count NUMBER;
     pending_history_refresh_jobs_count NUMBER;
+    refresh_submitted BOOLEAN;
+    handoff_complete BOOLEAN;
     attempts NUMBER DEFAULT 0;
 BEGIN
     pipe_status := PARSE_JSON(SYSTEM$PIPE_STATUS('{full_pipe_name_literal}'));
@@ -1286,23 +1296,37 @@ BEGIN
     IF (execution_state = 'STOPPED_MISSING_PIPE') THEN
         RETURN 'Legacy pipe does not exist';
     END IF;
-    pipe_definition := GET_DDL('PIPE', '{full_pipe_name_literal}', TRUE);
-    IF (POSITION('{full_cdc_table_name_literal}' IN pipe_definition) > 0 AND
-        POSITION('{current_stage_path_literal}' IN pipe_definition) > 0) THEN
-        RETURN 'Current sink-specific pipe is already installed';
-    END IF;
+    SELECT "DEFINITION", "COMMENT"
+    INTO :pipe_definition, :pipe_comment
+    FROM {database_identifier}.INFORMATION_SCHEMA.PIPES
+    WHERE "PIPE_SCHEMA" = '{schema_name_literal}' AND "PIPE_NAME" = '{pipe_name_literal}';
     IF (POSITION('{full_cdc_table_name_literal}' IN pipe_definition) = 0 OR
         POSITION('{legacy_stage_path_literal}' IN pipe_definition) = 0) THEN
         RAISE unexpected_pipe_definition;
     END IF;
-    IF (execution_state = 'PAUSED' AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
-        RETURN 'Legacy pipe is already drained and paused';
+    refresh_submitted := COALESCE(pipe_comment = '{refresh_submitted_marker}', FALSE);
+    handoff_complete := COALESCE(pipe_comment = '{handoff_complete_marker}', FALSE);
+    IF (handoff_complete) THEN
+        IF (execution_state = 'PAUSED' AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
+            RETURN 'Legacy pipe handoff is already complete';
+        END IF;
+        RAISE invalid_pipe_state;
+    END IF;
+    IF (execution_state = 'PAUSED') THEN
+        IF (refresh_submitted AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
+            EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} SET COMMENT = ''{handoff_complete_marker}''';
+            RETURN 'Legacy pipe handoff is complete';
+        END IF;
+        RAISE invalid_pipe_state;
     END IF;
     IF (execution_state != 'RUNNING') THEN
         RAISE invalid_pipe_state;
     END IF;
 
-    EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} REFRESH';
+    IF (NOT refresh_submitted) THEN
+        EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} REFRESH';
+        EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} SET COMMENT = ''{refresh_submitted_marker}''';
+    END IF;
 
     attempts := 0;
     WHILE (attempts <= {timeout}) DO
@@ -1332,7 +1356,7 @@ BEGIN
         pending_file_count := COALESCE(GET(pipe_status, 'pendingFileCount')::NUMBER, 0);
         pending_history_refresh_jobs_count := COALESCE(GET(pipe_status, 'pendingHistoryRefreshJobsCount')::NUMBER, 0);
         IF (execution_state = 'PAUSED' AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
-            RETURN 'Legacy pipe is drained and paused';
+            BREAK;
         END IF;
         IF (attempts = {timeout}) THEN
             RAISE pipe_pause_timeout;
@@ -1340,6 +1364,8 @@ BEGIN
         CALL SYSTEM$WAIT(1, 'SECONDS');
         attempts := attempts + 1;
     END WHILE;
+    EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} SET COMMENT = ''{handoff_complete_marker}''';
+    RETURN 'Legacy pipe handoff is complete';
 END;
 $$"#
     );
@@ -1959,21 +1985,25 @@ END;"#;
         ));
         assert!(drain_sql.contains("execution_state = 'STOPPED_MISSING_PIPE'"));
         assert!(drain_sql.contains("execution_state != 'RUNNING'"));
-        assert!(
-            drain_sql.contains(
-                r#"GET_DDL('PIPE', '"test_db"."test_schema"."reservations_pipe"', TRUE)"#
-            )
-        );
+        assert!(drain_sql.contains(
+            r#"FROM "test_db".INFORMATION_SCHEMA.PIPES WHERE "PIPE_SCHEMA" = 'test_schema' AND "PIPE_NAME" = 'reservations_pipe'"#
+        ));
         assert!(drain_sql.contains(
             r#"POSITION('"test_db"."test_schema"."reservations_cdc"' IN pipe_definition) = 0"#
         ));
         assert!(drain_sql.contains(
             r#"POSITION('@"test_db"."test_schema"."RW_S3_STAGE"/reservations/' IN pipe_definition) = 0"#
         ));
-        assert!(drain_sql.contains(
-            r#"POSITION('@"test_db"."test_schema"."RW_S3_STAGE"/reservations__rw_cdc_v2_7/' IN pipe_definition) > 0"#
-        ));
-        assert!(drain_sql.contains("Current sink-specific pipe is already installed"));
+        assert!(drain_sql.contains(&format!(
+            "COALESCE(pipe_comment = '{}', FALSE)",
+            SNOWFLAKE_LEGACY_PIPE_REFRESH_SUBMITTED_MARKER
+        )));
+        assert!(drain_sql.contains(&format!(
+            "COALESCE(pipe_comment = '{}', FALSE)",
+            SNOWFLAKE_LEGACY_PIPE_HANDOFF_COMPLETE_MARKER
+        )));
+        assert!(drain_sql.contains("IF (execution_state = 'PAUSED') THEN"));
+        assert!(!drain_sql.contains("Legacy pipe is already drained and paused"));
         assert_eq!(
             drain_sql
                 .matches("GET(pipe_status, 'pendingHistoryRefreshJobsCount')")
@@ -1984,7 +2014,7 @@ END;"#;
             drain_sql
                 .matches("pending_file_count = 0 AND pending_history_refresh_jobs_count = 0")
                 .count(),
-            3
+            4
         );
         assert!(drain_sql.contains(
             r#"EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" REFRESH'"#
@@ -1993,10 +2023,24 @@ END;"#;
             r#"EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" SET PIPE_EXECUTION_PAUSED = TRUE'"#
         ));
         let refresh_position = drain_sql.find("reservations_pipe\" REFRESH").unwrap();
+        let refresh_marker_position = drain_sql
+            .find(&format!(
+                "reservations_pipe\" SET COMMENT = ''{}''",
+                SNOWFLAKE_LEGACY_PIPE_REFRESH_SUBMITTED_MARKER
+            ))
+            .unwrap();
         let pause_position = drain_sql
             .find("reservations_pipe\" SET PIPE_EXECUTION_PAUSED = TRUE")
             .unwrap();
-        assert!(refresh_position < pause_position);
+        let complete_marker_position = drain_sql
+            .rfind(&format!(
+                "reservations_pipe\" SET COMMENT = ''{}''",
+                SNOWFLAKE_LEGACY_PIPE_HANDOFF_COMPLETE_MARKER
+            ))
+            .unwrap();
+        assert!(refresh_position < refresh_marker_position);
+        assert!(refresh_marker_position < pause_position);
+        assert!(pause_position < complete_marker_position);
         assert!(drain_sql.contains(&format!(
             "IF (attempts = {}) THEN",
             SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS
@@ -2020,10 +2064,21 @@ END;"#;
             build_snowflake_cdc_stage_path("target", sink_1),
             build_snowflake_cdc_stage_path("target", sink_2)
         );
-        let task_name = build_snowflake_merge_task_name("target");
+        let task_name = build_snowflake_merge_task_name("cdc", "target", sink_1.as_raw_id());
         assert!(task_name.starts_with("rw_snowflake_sink_cdc_task_"));
         assert!(task_name.len() <= SNOWFLAKE_MAX_IDENTIFIER_LENGTH);
-        assert_eq!(task_name, build_snowflake_merge_task_name("target"));
+        assert_eq!(
+            task_name,
+            build_snowflake_merge_task_name("cdc", "target", sink_1.as_raw_id())
+        );
+        assert_ne!(
+            task_name,
+            build_snowflake_merge_task_name("cdc", "target", sink_2.as_raw_id())
+        );
+        assert_ne!(
+            task_name,
+            build_snowflake_merge_task_name("other_cdc", "target", sink_1.as_raw_id())
+        );
         assert_eq!(
             build_legacy_snowflake_merge_task_name("cdc", "target"),
             Some("rw_snowflake_sink_from_cdc_to_target".to_owned())
@@ -2031,7 +2086,8 @@ END;"#;
 
         let long_name = "x".repeat(SNOWFLAKE_MAX_IDENTIFIER_LENGTH);
         assert!(
-            build_snowflake_merge_task_name(&long_name).len() <= SNOWFLAKE_MAX_IDENTIFIER_LENGTH
+            build_snowflake_merge_task_name(&long_name, &long_name, u32::MAX).len()
+                <= SNOWFLAKE_MAX_IDENTIFIER_LENGTH
         );
         assert_eq!(
             build_legacy_snowflake_merge_task_name(&long_name, &long_name),
@@ -2042,7 +2098,7 @@ END;"#;
     #[test]
     fn test_legacy_task_handoff_does_not_target_sink_specific_task() {
         let context = SnowflakeTaskContext {
-            task_name: Some(build_snowflake_merge_task_name("target")),
+            task_name: Some(build_snowflake_merge_task_name("cdc", "target", 1)),
             cdc_table_name: Some("cdc".to_owned()),
             target_table_name: "target".to_owned(),
             database: "test_db".to_owned(),
