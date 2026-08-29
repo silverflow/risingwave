@@ -567,7 +567,7 @@ impl CoordinatorWorker {
         db: DatabaseConnection,
         param: SinkParam,
         request_rx: UnboundedReceiver<SinkWriterCoordinationHandle>,
-        coordinator: SinkCommitCoordinator,
+        mut coordinator: SinkCommitCoordinator,
         subscriber: SinkCommittedEpochSubscriber,
     ) {
         let mut worker = CoordinatorWorker {
@@ -581,7 +581,24 @@ impl CoordinatorWorker {
             curr_state: CoordinatorWorkerState::Running,
         };
 
-        if let Err(e) = worker.run_coordination(db, coordinator, subscriber).await {
+        let coordination_result = worker
+            .run_coordination(db, &mut coordinator, subscriber)
+            .await;
+        let shutdown_result = match &mut coordinator {
+            SinkCommitCoordinator::SinglePhase(coordinator) => coordinator.shutdown().await,
+            SinkCommitCoordinator::TwoPhase(_) => Ok(()),
+        };
+        let result = match (coordination_result, shutdown_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(error)) => Err(error.into()),
+            (Err(coordination_error), Err(shutdown_error)) => Err(anyhow!(
+                "coordination failed: {}; coordinator shutdown also failed: {}",
+                coordination_error.as_report(),
+                shutdown_error.as_report()
+            )),
+        };
+        if let Err(e) = result {
             for handle in worker.handle_manager.writer_handles.into_values() {
                 handle.abort(Status::internal(format!(
                     "failed to run coordination: {:?}",
@@ -670,7 +687,7 @@ impl CoordinatorWorker {
     async fn run_coordination(
         &mut self,
         db: DatabaseConnection,
-        mut coordinator: SinkCommitCoordinator,
+        coordinator: &mut SinkCommitCoordinator,
         subscriber: SinkCommittedEpochSubscriber,
     ) -> anyhow::Result<()> {
         let sink_id = self.handle_manager.param.sink_id;
@@ -680,9 +697,9 @@ impl CoordinatorWorker {
             .instrument_await("acquire_sink_coordinator_init_permit")
             .await?;
         let mut two_phase_handler = self
-            .init_state_from_store(&db, sink_id, subscriber, &mut coordinator)
+            .init_state_from_store(&db, sink_id, subscriber, coordinator)
             .await?;
-        match &mut coordinator {
+        match &mut *coordinator {
             SinkCommitCoordinator::SinglePhase(coordinator) => coordinator.init().await?,
             SinkCommitCoordinator::TwoPhase(coordinator) => coordinator.init().await?,
         }
@@ -734,7 +751,7 @@ impl CoordinatorWorker {
                 CoordinatorWorkerEvent::ReadyToCommit(epoch, metadata, schema_change) => {
                     let start_time = Instant::now();
                     let commit_fut = async {
-                        match &mut coordinator {
+                        match &mut *coordinator {
                             SinkCommitCoordinator::SinglePhase(coordinator) => {
                                 assert!(metadata.is_none());
                                 if let Some(schema_change) = schema_change {
@@ -829,7 +846,7 @@ impl CoordinatorWorker {
                     metadatas.push(metadata);
                 }
 
-                match &mut coordinator {
+                match &mut *coordinator {
                     SinkCommitCoordinator::SinglePhase(coordinator) => {
                         if !metadatas.is_empty() {
                             let start_time = Instant::now();

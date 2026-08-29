@@ -14,6 +14,7 @@
 
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -21,6 +22,7 @@ use phf::{Set, phf_set};
 use risingwave_common::array::StreamChunk;
 use risingwave_common::catalog::Schema;
 use risingwave_common::types::DataType;
+use risingwave_common::util::hash_util::XxHash64Builder;
 use risingwave_pb::connector_service::{SinkMetadata, sink_metadata};
 use risingwave_pb::stream_plan::PbSinkSchemaChange;
 use serde::Deserialize;
@@ -52,6 +54,8 @@ pub const SNOWFLAKE_SINK_V2: &str = "snowflake_v2";
 
 const SNOWFLAKE_CDC_BATCH_TABLE_PREFIX: &str = "rw_snowflake_sink_cdc_batch";
 const SNOWFLAKE_CDC_STAGE_SUFFIX: &str = "__rw_cdc_v2";
+const SNOWFLAKE_CDC_TASK_PREFIX: &str = "rw_snowflake_sink_cdc_task";
+const SNOWFLAKE_MAX_IDENTIFIER_LENGTH: usize = 255;
 const SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS: u32 = 60;
 const SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS: u32 = 600;
 
@@ -73,6 +77,26 @@ fn build_snowflake_cdc_stage_path(target_table_name: &str, sink_id: SinkId) -> S
 
 fn build_snowflake_cdc_batch_table_name(sink_id: u32) -> String {
     format!("{SNOWFLAKE_CDC_BATCH_TABLE_PREFIX}_{sink_id}")
+}
+
+fn build_legacy_snowflake_merge_task_name(
+    cdc_table_name: &str,
+    target_table_name: &str,
+) -> Option<String> {
+    // Versions before sink-specific CDC staging used this shared task name. Keep it only for the
+    // upgrade handoff so new sink coordinators never share ownership of a task. A legacy name over
+    // Snowflake's identifier limit could never have existed, so skip migration SQL for it.
+    let task_name = format!("rw_snowflake_sink_from_{cdc_table_name}_to_{target_table_name}");
+    (task_name.chars().count() <= SNOWFLAKE_MAX_IDENTIFIER_LENGTH).then_some(task_name)
+}
+
+fn build_snowflake_merge_task_name(target_table_name: &str) -> String {
+    // The task is destination-scoped so recovery and drop/recreate always quiesce the same durable
+    // Snowflake object. Frontend validation prevents multiple active sinks from sharing the target.
+    // Hash user-provided names to keep the generated identifier well below Snowflake's limit.
+    let mut hasher = XxHash64Builder.build_hasher();
+    hasher.write(target_table_name.as_bytes());
+    format!("{SNOWFLAKE_CDC_TASK_PREFIX}_{:016x}", hasher.finish())
 }
 
 #[serde_as]
@@ -103,6 +127,8 @@ pub struct SnowflakeV2Config {
     #[serde_as(as = "DisplayFromStr")]
     pub write_intermediate_interval_seconds: u64,
 
+    /// Warehouse for user-managed tasks. For serverless tasks, this is only selected on the
+    /// coordinator's JDBC session when provided.
     #[serde(rename = "warehouse")]
     pub snowflake_warehouse: Option<String>,
 
@@ -201,6 +227,9 @@ impl SnowflakeV2Config {
             .ok_or(SinkError::Config(anyhow!("username is required")))?;
 
         let mut connection_properties: Vec<(String, String)> = vec![("user".to_owned(), username)];
+        if let Some(warehouse) = &self.snowflake_warehouse {
+            connection_properties.push(("warehouse".to_owned(), warehouse.clone()));
+        }
 
         // auth_method is guaranteed to be Some after validation in from_btreemap
         match self.auth_method.as_deref().unwrap() {
@@ -278,12 +307,6 @@ impl SnowflakeV2Config {
                 "`task.target_completion_interval` requires `task.serverless` to be true"
             )));
         }
-        if config.task_serverless && config.snowflake_warehouse.is_some() {
-            return Err(SinkError::Config(anyhow!(
-                "`task.serverless` must not be combined with `warehouse`"
-            )));
-        }
-
         // Normalize and validate authentication method
         let has_password = config.password.is_some();
         let has_file = config.private_key_file.is_some();
@@ -427,6 +450,11 @@ impl SnowflakeV2Config {
                 .ok_or(SinkError::Config(anyhow!(
                     "intermediate.table.name is required"
                 )))?;
+            if target_table_name == cdc_table_name {
+                return Err(SinkError::Config(anyhow!(
+                    "Snowflake target and intermediate table names must be different"
+                )));
+            }
             let batch_table_name = build_snowflake_cdc_batch_table_name(snowflake_task_ctx.sink_id);
             if target_table_name == batch_table_name || cdc_table_name == batch_table_name {
                 return Err(SinkError::Config(anyhow!(
@@ -465,9 +493,8 @@ impl SnowflakeV2Config {
                     .map(|field| field.name.clone())
                     .collect(),
             );
-            snowflake_task_ctx.task_name = Some(format!(
-                "rw_snowflake_sink_from_{cdc_table_name}_to_{target_table_name}"
-            ));
+            snowflake_task_ctx.task_name =
+                Some(build_snowflake_merge_task_name(&target_table_name));
         }
         Ok(Some((snowflake_task_ctx, client)))
     }
@@ -807,10 +834,25 @@ impl SinglePhaseCommitCoordinator for SnowflakeSinkCommitter {
     async fn init(&mut self) -> Result<()> {
         if let Some(client) = &self.client {
             // Todo: move this to validate
+            // Quiesce this sink's task on restart, then retire the shared task used by older
+            // versions before enabling the destination-scoped replacement.
             client.execute_quiesce_merge_into_task().await?;
+            client.execute_quiesce_legacy_merge_into_task().await?;
             client.execute_drain_legacy_pipe().await?;
+            client.execute_drop_legacy_merge_into_task().await?;
             client.execute_create_pipe().await?;
             client.execute_create_merge_into_task().await?;
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        if let Some(sender) = self.shutdown_sender.take() {
+            let _ = sender.send(()); // Ignore the result, as the receiver may have been dropped.
+        }
+        if let Some(client) = &self.client {
+            client.execute_quiesce_merge_into_task().await?;
+            client.execute_drop_task().await?;
         }
         Ok(())
     }
@@ -853,14 +895,11 @@ impl SinglePhaseCommitCoordinator for SnowflakeSinkCommitter {
 
 impl Drop for SnowflakeSinkCommitter {
     fn drop(&mut self) {
-        if let Some(client) = self.client.take() {
-            if let Some(sender) = self.shutdown_sender.take() {
-                let _ = sender.send(()); // Ignore the result, as the receiver may have been dropped.
-            }
-            tokio::spawn(async move {
-                client.execute_drop_task().await.ok();
-            });
+        if let Some(sender) = self.shutdown_sender.take() {
+            let _ = sender.send(()); // Ignore the result, as the receiver may have been dropped.
         }
+        // Remote cleanup is awaited by `shutdown`. `Drop` only stops the local periodic task so it
+        // cannot race with a replacement coordinator during failover or recovery.
     }
 }
 
@@ -881,6 +920,8 @@ impl SnowflakeJniClient {
         &mut self,
         columns: &Vec<(String, String)>,
     ) -> Result<()> {
+        // Dropping or replacing a Snowflake task does not cancel its current execution.
+        self.execute_quiesce_merge_into_task().await?;
         self.execute_drop_task().await?;
         if let Some(names) = self.snowflake_task_context.all_column_names.as_mut() {
             names.extend(columns.iter().map(|(name, _)| name.clone()));
@@ -926,31 +967,67 @@ impl SnowflakeJniClient {
     }
 
     pub async fn execute_quiesce_merge_into_task(&self) -> Result<()> {
-        if self.snowflake_task_context.task_name.is_some() {
-            self.jdbc_client
-                .execute_sql_sync(build_quiesce_task_sqls(&self.snowflake_task_context))
-                .await?;
+        if let Some(task_name) = self.snowflake_task_context.task_name.as_deref() {
+            self.execute_quiesce_named_task(task_name).await?;
         }
         Ok(())
     }
 
-    pub async fn execute_drop_task(&self) -> Result<()> {
-        if self.snowflake_task_context.task_name.is_some() {
-            let sql = build_drop_task_sql(&self.snowflake_task_context);
-            if let Err(e) = self.jdbc_client.execute_sql_sync(vec![sql]).await {
-                tracing::error!(
-                    "Failed to drop Snowflake sink task {:?}: {:?}",
-                    self.snowflake_task_context.task_name,
-                    e.as_report()
-                );
-            } else {
-                tracing::info!(
-                    "Snowflake sink task {:?} dropped",
-                    self.snowflake_task_context.task_name
-                );
-            }
+    pub async fn execute_quiesce_legacy_merge_into_task(&self) -> Result<()> {
+        if let Some(task_name) = self.legacy_merge_task_name() {
+            self.execute_quiesce_named_task(&task_name).await?;
         }
         Ok(())
+    }
+
+    async fn execute_quiesce_named_task(&self, task_name: &str) -> Result<()> {
+        self.jdbc_client
+            .execute_sql_sync(build_quiesce_task_sqls_for_name(
+                &self.snowflake_task_context,
+                task_name,
+            ))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn execute_drop_task(&self) -> Result<()> {
+        if let Some(task_name) = self.snowflake_task_context.task_name.as_deref() {
+            self.execute_drop_named_task(task_name).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn execute_drop_legacy_merge_into_task(&self) -> Result<()> {
+        if let Some(task_name) = self.legacy_merge_task_name() {
+            self.execute_drop_named_task(&task_name).await?;
+        }
+        Ok(())
+    }
+
+    async fn execute_drop_named_task(&self, task_name: &str) -> Result<()> {
+        let sql = build_drop_task_sql_for_name(&self.snowflake_task_context, task_name);
+        if let Err(e) = self.jdbc_client.execute_sql_sync(vec![sql]).await {
+            tracing::error!(
+                "Failed to drop Snowflake sink task {:?}: {:?}",
+                task_name,
+                e.as_report()
+            );
+        } else {
+            tracing::info!("Snowflake sink task {:?} dropped", task_name);
+        }
+        Ok(())
+    }
+
+    fn legacy_merge_task_name(&self) -> Option<String> {
+        self.snowflake_task_context
+            .cdc_table_name
+            .as_deref()
+            .and_then(|cdc_table_name| {
+                build_legacy_snowflake_merge_task_name(
+                    cdc_table_name,
+                    &self.snowflake_task_context.target_table_name,
+                )
+            })
     }
 
     pub async fn execute_create_table(&self) -> Result<()> {
@@ -1147,13 +1224,45 @@ fn build_flush_pipe_sql(database: &str, schema: &str, pipe_name: &str) -> String
 fn build_drain_legacy_pipe_sqls(snowflake_task_context: &SnowflakeTaskContext) -> Vec<String> {
     let SnowflakeTaskContext {
         target_table_name,
+        cdc_table_name,
         database,
         schema_name,
+        stage,
+        stage_path,
         ..
     } = snowflake_task_context;
     let pipe_name = format!("{target_table_name}_pipe");
     let full_pipe_name = format!(r#""{}"."{}"."{}""#, database, schema_name, pipe_name);
     let full_pipe_name_literal = full_pipe_name.replace('\'', "''");
+    let full_cdc_table_name = build_full_table_name(
+        database,
+        schema_name,
+        cdc_table_name
+            .as_deref()
+            .expect("intermediate table is required for legacy pipe handoff"),
+    );
+    let full_cdc_table_name_literal = full_cdc_table_name.replace('\'', "''");
+    let legacy_stage_path = format!(
+        r#"@"{}"."{}"."{}"/{target_table_name}/"#,
+        database,
+        schema_name,
+        stage
+            .as_deref()
+            .expect("stage is required for legacy pipe handoff")
+    );
+    let legacy_stage_path_literal = legacy_stage_path.replace('\'', "''");
+    let current_stage_path = format!(
+        r#"@"{}"."{}"."{}"/{}/"#,
+        database,
+        schema_name,
+        stage
+            .as_deref()
+            .expect("stage is required for legacy pipe handoff"),
+        stage_path
+            .as_deref()
+            .expect("stage path is required for legacy pipe handoff")
+    );
+    let current_stage_path_literal = current_stage_path.replace('\'', "''");
     let timeout = SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS;
 
     let drain_pipe_sql = format!(
@@ -1162,18 +1271,31 @@ DECLARE
     pipe_drain_timeout EXCEPTION (-20002, 'Timed out waiting for the legacy RisingWave Snowflake sink pipe to drain.');
     pipe_pause_timeout EXCEPTION (-20003, 'Timed out waiting for the legacy RisingWave Snowflake sink pipe to pause.');
     invalid_pipe_state EXCEPTION (-20004, 'The legacy RisingWave Snowflake sink pipe must be running before the first upgrade handoff.');
+    unexpected_pipe_definition EXCEPTION (-20005, 'The existing Snowflake pipe is not the legacy pipe owned by this RisingWave upsert sink.');
     pipe_status VARIANT;
+    pipe_definition STRING;
     execution_state STRING;
     pending_file_count NUMBER;
+    pending_history_refresh_jobs_count NUMBER;
     attempts NUMBER DEFAULT 0;
 BEGIN
     pipe_status := PARSE_JSON(SYSTEM$PIPE_STATUS('{full_pipe_name_literal}'));
     execution_state := GET(pipe_status, 'executionState')::STRING;
     pending_file_count := COALESCE(GET(pipe_status, 'pendingFileCount')::NUMBER, 0);
+    pending_history_refresh_jobs_count := COALESCE(GET(pipe_status, 'pendingHistoryRefreshJobsCount')::NUMBER, 0);
     IF (execution_state = 'STOPPED_MISSING_PIPE') THEN
         RETURN 'Legacy pipe does not exist';
     END IF;
-    IF (execution_state = 'PAUSED' AND pending_file_count = 0) THEN
+    pipe_definition := GET_DDL('PIPE', '{full_pipe_name_literal}', TRUE);
+    IF (POSITION('{full_cdc_table_name_literal}' IN pipe_definition) > 0 AND
+        POSITION('{current_stage_path_literal}' IN pipe_definition) > 0) THEN
+        RETURN 'Current sink-specific pipe is already installed';
+    END IF;
+    IF (POSITION('{full_cdc_table_name_literal}' IN pipe_definition) = 0 OR
+        POSITION('{legacy_stage_path_literal}' IN pipe_definition) = 0) THEN
+        RAISE unexpected_pipe_definition;
+    END IF;
+    IF (execution_state = 'PAUSED' AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
         RETURN 'Legacy pipe is already drained and paused';
     END IF;
     IF (execution_state != 'RUNNING') THEN
@@ -1187,10 +1309,11 @@ BEGIN
         pipe_status := PARSE_JSON(SYSTEM$PIPE_STATUS('{full_pipe_name_literal}'));
         execution_state := GET(pipe_status, 'executionState')::STRING;
         pending_file_count := COALESCE(GET(pipe_status, 'pendingFileCount')::NUMBER, 0);
+        pending_history_refresh_jobs_count := COALESCE(GET(pipe_status, 'pendingHistoryRefreshJobsCount')::NUMBER, 0);
         IF (execution_state != 'RUNNING') THEN
             RAISE invalid_pipe_state;
         END IF;
-        IF (pending_file_count = 0) THEN
+        IF (pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
             BREAK;
         END IF;
         IF (attempts = {timeout}) THEN
@@ -1207,7 +1330,8 @@ BEGIN
         pipe_status := PARSE_JSON(SYSTEM$PIPE_STATUS('{full_pipe_name_literal}'));
         execution_state := GET(pipe_status, 'executionState')::STRING;
         pending_file_count := COALESCE(GET(pipe_status, 'pendingFileCount')::NUMBER, 0);
-        IF (execution_state = 'PAUSED' AND pending_file_count = 0) THEN
+        pending_history_refresh_jobs_count := COALESCE(GET(pipe_status, 'pendingHistoryRefreshJobsCount')::NUMBER, 0);
+        IF (execution_state = 'PAUSED' AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
             RETURN 'Legacy pipe is drained and paused';
         END IF;
         IF (attempts = {timeout}) THEN
@@ -1249,43 +1373,30 @@ fn build_start_task_sql(snowflake_task_context: &SnowflakeTaskContext) -> String
     format!("ALTER TASK {} RESUME", full_task_name)
 }
 
-fn build_quiesce_task_sqls(snowflake_task_context: &SnowflakeTaskContext) -> Vec<String> {
+fn build_quiesce_task_sqls_for_name(
+    snowflake_task_context: &SnowflakeTaskContext,
+    task_name: &str,
+) -> Vec<String> {
     let SnowflakeTaskContext {
-        task_name,
         database,
         schema_name: schema,
         ..
     } = snowflake_task_context;
-    let task_name = task_name.as_ref().unwrap();
     let full_task_name = format!(r#""{}"."{}"."{}""#, database, schema, task_name);
     let full_task_name_literal = full_task_name.replace('\'', "''");
-    let task_name_literal = task_name.replace('\'', "''");
-    let database_literal = database.replace('\'', "''");
-    let schema_literal = schema.replace('\'', "''");
     let timeout = SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS;
 
     let suspend_task_sql = format!("ALTER TASK IF EXISTS {full_task_name} SUSPEND");
-    let cancel_task_sql =
-        format!("SELECT SYSTEM$USER_TASK_CANCEL_ONGOING_EXECUTIONS('{full_task_name_literal}')");
     let wait_for_task_sql = format!(
         r#"EXECUTE IMMEDIATE $$
 DECLARE
     task_quiescence_timeout EXCEPTION (-20001, 'Timed out waiting for the existing RisingWave Snowflake sink task to stop.');
-    running_count NUMBER DEFAULT 1;
+    cancel_result STRING;
     attempts NUMBER DEFAULT 0;
 BEGIN
     WHILE (attempts <= {timeout}) DO
-        running_count := (
-            SELECT COUNT(*)
-            FROM TABLE("{database}".INFORMATION_SCHEMA.TASK_HISTORY(
-                RESULT_LIMIT => 10000,
-                TASK_NAME => '{task_name_literal}'
-            ))
-            WHERE STATE = 'EXECUTING'
-              AND DATABASE_NAME = '{database_literal}'
-              AND SCHEMA_NAME = '{schema_literal}'
-        );
-        IF (running_count = 0) THEN
+        cancel_result := SYSTEM$USER_TASK_CANCEL_ONGOING_EXECUTIONS('{full_task_name_literal}');
+        IF (cancel_result ILIKE '%has no currently running executions%') THEN
             RETURN 'Task is quiescent';
         END IF;
         IF (attempts = {timeout}) THEN
@@ -1298,22 +1409,19 @@ END;
 $$"#
     );
 
-    vec![suspend_task_sql, cancel_task_sql, wait_for_task_sql]
+    vec![suspend_task_sql, wait_for_task_sql]
 }
 
-fn build_drop_task_sql(snowflake_task_context: &SnowflakeTaskContext) -> String {
+fn build_drop_task_sql_for_name(
+    snowflake_task_context: &SnowflakeTaskContext,
+    task_name: &str,
+) -> String {
     let SnowflakeTaskContext {
-        task_name,
         database,
         schema_name: schema,
         ..
     } = snowflake_task_context;
-    let full_task_name = format!(
-        r#""{}"."{}"."{}""#,
-        database,
-        schema,
-        task_name.as_ref().unwrap()
-    );
+    let full_task_name = format!(r#""{}"."{}"."{}""#, database, schema, task_name);
     format!("DROP TASK IF EXISTS {}", full_task_name)
 }
 
@@ -1581,18 +1689,19 @@ mod tests {
     }
 
     #[test]
-    fn test_snowflake_serverless_task_rejects_warehouse() {
+    fn test_snowflake_serverless_task_uses_warehouse_for_jdbc_session() {
         let mut props = base_properties();
         props.insert("password".to_owned(), "secret".to_owned());
         props.insert("type".to_owned(), "upsert".to_owned());
         props.insert("task.serverless".to_owned(), "true".to_owned());
         props.insert("warehouse".to_owned(), "test_warehouse".to_owned());
 
-        let err = SnowflakeV2Config::from_btreemap(&props).unwrap_err();
-        assert!(
-            err.as_report()
-                .to_string()
-                .contains("`task.serverless` must not be combined with `warehouse`")
+        let config = SnowflakeV2Config::from_btreemap(&props).unwrap();
+        let (_, connection_properties) = config.build_jdbc_connection_properties().unwrap();
+        let connection_properties: BTreeMap<_, _> = connection_properties.into_iter().collect();
+        assert_eq!(
+            connection_properties.get("warehouse"),
+            Some(&"test_warehouse".to_owned())
         );
     }
 
@@ -1834,8 +1943,11 @@ END;"#;
     fn test_drain_and_pause_legacy_pipe_without_replacing_its_load_history() {
         let context = SnowflakeTaskContext {
             target_table_name: "reservations".to_owned(),
+            cdc_table_name: Some("reservations_cdc".to_owned()),
             database: "test_db".to_owned(),
             schema_name: "test_schema".to_owned(),
+            stage: Some("RW_S3_STAGE".to_owned()),
+            stage_path: Some("reservations__rw_cdc_v2_7".to_owned()),
             ..Default::default()
         };
         let sqls = build_drain_legacy_pipe_sqls(&context);
@@ -1847,8 +1959,33 @@ END;"#;
         ));
         assert!(drain_sql.contains("execution_state = 'STOPPED_MISSING_PIPE'"));
         assert!(drain_sql.contains("execution_state != 'RUNNING'"));
-        assert!(drain_sql.contains("pending_file_count = 0"));
-        assert!(drain_sql.contains("execution_state = 'PAUSED' AND pending_file_count = 0"));
+        assert!(
+            drain_sql.contains(
+                r#"GET_DDL('PIPE', '"test_db"."test_schema"."reservations_pipe"', TRUE)"#
+            )
+        );
+        assert!(drain_sql.contains(
+            r#"POSITION('"test_db"."test_schema"."reservations_cdc"' IN pipe_definition) = 0"#
+        ));
+        assert!(drain_sql.contains(
+            r#"POSITION('@"test_db"."test_schema"."RW_S3_STAGE"/reservations/' IN pipe_definition) = 0"#
+        ));
+        assert!(drain_sql.contains(
+            r#"POSITION('@"test_db"."test_schema"."RW_S3_STAGE"/reservations__rw_cdc_v2_7/' IN pipe_definition) > 0"#
+        ));
+        assert!(drain_sql.contains("Current sink-specific pipe is already installed"));
+        assert_eq!(
+            drain_sql
+                .matches("GET(pipe_status, 'pendingHistoryRefreshJobsCount')")
+                .count(),
+            3
+        );
+        assert_eq!(
+            drain_sql
+                .matches("pending_file_count = 0 AND pending_history_refresh_jobs_count = 0")
+                .count(),
+            3
+        );
         assert!(drain_sql.contains(
             r#"EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" REFRESH'"#
         ));
@@ -1875,6 +2012,60 @@ END;"#;
     }
 
     #[test]
+    fn test_cdc_stage_is_sink_specific_and_task_name_is_bounded() {
+        let sink_1 = SinkId::new(1);
+        let sink_2 = SinkId::new(2);
+
+        assert_ne!(
+            build_snowflake_cdc_stage_path("target", sink_1),
+            build_snowflake_cdc_stage_path("target", sink_2)
+        );
+        let task_name = build_snowflake_merge_task_name("target");
+        assert!(task_name.starts_with("rw_snowflake_sink_cdc_task_"));
+        assert!(task_name.len() <= SNOWFLAKE_MAX_IDENTIFIER_LENGTH);
+        assert_eq!(task_name, build_snowflake_merge_task_name("target"));
+        assert_eq!(
+            build_legacy_snowflake_merge_task_name("cdc", "target"),
+            Some("rw_snowflake_sink_from_cdc_to_target".to_owned())
+        );
+
+        let long_name = "x".repeat(SNOWFLAKE_MAX_IDENTIFIER_LENGTH);
+        assert!(
+            build_snowflake_merge_task_name(&long_name).len() <= SNOWFLAKE_MAX_IDENTIFIER_LENGTH
+        );
+        assert_eq!(
+            build_legacy_snowflake_merge_task_name(&long_name, &long_name),
+            None
+        );
+    }
+
+    #[test]
+    fn test_legacy_task_handoff_does_not_target_sink_specific_task() {
+        let context = SnowflakeTaskContext {
+            task_name: Some(build_snowflake_merge_task_name("target")),
+            cdc_table_name: Some("cdc".to_owned()),
+            target_table_name: "target".to_owned(),
+            database: "test_db".to_owned(),
+            schema_name: "test_schema".to_owned(),
+            ..Default::default()
+        };
+        let legacy_task_name = build_legacy_snowflake_merge_task_name("cdc", "target").unwrap();
+
+        let active_task_sqls =
+            build_quiesce_task_sqls_for_name(&context, context.task_name.as_deref().unwrap());
+        let legacy_task_sqls = build_quiesce_task_sqls_for_name(&context, &legacy_task_name);
+        assert_ne!(active_task_sqls[0], legacy_task_sqls[0]);
+        assert_eq!(
+            legacy_task_sqls[0],
+            r#"ALTER TASK IF EXISTS "test_db"."test_schema"."rw_snowflake_sink_from_cdc_to_target" SUSPEND"#
+        );
+        assert_eq!(
+            build_drop_task_sql_for_name(&context, &legacy_task_name),
+            r#"DROP TASK IF EXISTS "test_db"."test_schema"."rw_snowflake_sink_from_cdc_to_target""#
+        );
+    }
+
+    #[test]
     fn test_quiesce_task_before_legacy_pipe_refresh() {
         let context = SnowflakeTaskContext {
             task_name: Some("test_task".to_owned()),
@@ -1883,24 +2074,19 @@ END;"#;
             ..Default::default()
         };
 
-        let sqls = build_quiesce_task_sqls(&context);
-        assert_eq!(sqls.len(), 3);
+        let sqls =
+            build_quiesce_task_sqls_for_name(&context, context.task_name.as_deref().unwrap());
+        assert_eq!(sqls.len(), 2);
         assert_eq!(
             sqls[0],
             r#"ALTER TASK IF EXISTS "test_db"."test_schema"."test_task" SUSPEND"#
         );
-        assert_eq!(
-            sqls[1],
-            r#"SELECT SYSTEM$USER_TASK_CANCEL_ONGOING_EXECUTIONS('"test_db"."test_schema"."test_task"')"#
-        );
-
-        let wait_sql = normalize_sql(&sqls[2]);
+        let wait_sql = normalize_sql(&sqls[1]);
         assert!(wait_sql.contains(
-            r#"FROM TABLE("test_db".INFORMATION_SCHEMA.TASK_HISTORY( RESULT_LIMIT => 10000, TASK_NAME => 'test_task' ))"#
+            r#"cancel_result := SYSTEM$USER_TASK_CANCEL_ONGOING_EXECUTIONS('"test_db"."test_schema"."test_task"')"#
         ));
-        assert!(wait_sql.contains("WHERE STATE = 'EXECUTING'"));
-        assert!(wait_sql.contains("DATABASE_NAME = 'test_db'"));
-        assert!(wait_sql.contains("SCHEMA_NAME = 'test_schema'"));
+        assert!(wait_sql.contains("has no currently running executions"));
+        assert!(!wait_sql.contains("INFORMATION_SCHEMA.TASK_HISTORY"));
         assert!(wait_sql.contains(&format!(
             "IF (attempts = {}) THEN",
             SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS

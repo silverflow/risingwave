@@ -916,6 +916,11 @@ pub trait SinglePhaseCommitCoordinator {
     /// Initialize the sink committer coordinator.
     async fn init(&mut self) -> Result<()>;
 
+    /// Gracefully shut down the sink committer coordinator.
+    async fn shutdown(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Commit data directly using single-phase strategy.
     async fn commit_data(&mut self, epoch: u64, metadata: Vec<SinkMetadata>) -> Result<()>;
 
