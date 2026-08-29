@@ -39,7 +39,9 @@ use risingwave_connector::sink::file_sink::s3::SnowflakeSink;
 use risingwave_connector::sink::iceberg::{ICEBERG_SINK, IcebergConfig};
 use risingwave_connector::sink::kafka::KAFKA_SINK;
 use risingwave_connector::sink::snowflake_redshift::redshift::RedshiftSink;
-use risingwave_connector::sink::snowflake_redshift::snowflake::SnowflakeV2Sink;
+use risingwave_connector::sink::snowflake_redshift::snowflake::{
+    SNOWFLAKE_CDC_PROTOCOL_VERSION, SNOWFLAKE_CDC_PROTOCOL_VERSION_KEY, SnowflakeV2Sink,
+};
 use risingwave_connector::sink::{
     CONNECTOR_TYPE_KEY, SINK_SNAPSHOT_OPTION, SINK_TYPE_OPTION, SINK_TYPE_UPSERT,
     SINK_USER_FORCE_APPEND_ONLY_OPTION, SINK_USER_IGNORE_DELETE_OPTION, Sink, enforce_secret_sink,
@@ -225,6 +227,7 @@ pub async fn gen_sink_plan(
         .get(CONNECTOR_TYPE_KEY)
         .cloned()
         .ok_or_else(|| ErrorCode::BindError(format!("missing field '{CONNECTOR_TYPE_KEY}'")))?;
+    stamp_snowflake_cdc_protocol_version(&mut resolved_with_options);
     ensure_local_fs_connector_allowed(session, &connector)?;
 
     // Used for debezium's table name
@@ -847,6 +850,17 @@ fn is_snowflake_s3_upsert_sink(properties: &BTreeMap<String, String>) -> bool {
             .is_some_and(|with_s3| with_s3.eq_ignore_ascii_case("false"))
 }
 
+fn stamp_snowflake_cdc_protocol_version(properties: &mut BTreeMap<String, String>) {
+    if is_snowflake_s3_upsert_sink(properties) {
+        // Legacy catalogs do not contain this key. Persisting it lets the connector distinguish a
+        // fresh sink from a legacy sink whose Snowpipe object was unexpectedly removed.
+        properties.insert(
+            SNOWFLAKE_CDC_PROTOCOL_VERSION_KEY.to_owned(),
+            SNOWFLAKE_CDC_PROTOCOL_VERSION.to_string(),
+        );
+    }
+}
+
 fn prepare_replace_sink(
     handle_args: &mut HandlerArgs,
     stmt: &CreateSinkStatement,
@@ -1233,7 +1247,10 @@ pub mod tests {
     use risingwave_common::catalog::{CreateType, DEFAULT_DATABASE_NAME, DEFAULT_SCHEMA_NAME};
     use risingwave_common::config::FrontendConfig;
 
-    use super::is_snowflake_s3_upsert_sink;
+    use super::{
+        SNOWFLAKE_CDC_PROTOCOL_VERSION, SNOWFLAKE_CDC_PROTOCOL_VERSION_KEY,
+        is_snowflake_s3_upsert_sink, stamp_snowflake_cdc_protocol_version,
+    };
     use crate::catalog::root_catalog::SchemaPath;
     use crate::test_utils::{LocalFrontend, PROTO_FILE_DATA, create_proto_file};
 
@@ -1255,6 +1272,21 @@ pub mod tests {
         properties.insert("type".to_owned(), "upsert".to_owned());
         properties.insert("connector".to_owned(), "kafka".to_owned());
         assert!(!is_snowflake_s3_upsert_sink(&properties));
+    }
+
+    #[test]
+    fn test_new_snowflake_upsert_sink_is_stamped_with_current_cdc_protocol() {
+        let mut properties = BTreeMap::from([
+            ("connector".to_owned(), "snowflake_v2".to_owned()),
+            ("type".to_owned(), "upsert".to_owned()),
+        ]);
+
+        stamp_snowflake_cdc_protocol_version(&mut properties);
+
+        assert_eq!(
+            properties.get(SNOWFLAKE_CDC_PROTOCOL_VERSION_KEY),
+            Some(&SNOWFLAKE_CDC_PROTOCOL_VERSION.to_string())
+        );
     }
 
     #[tokio::test]

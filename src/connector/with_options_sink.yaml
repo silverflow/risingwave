@@ -1806,6 +1806,12 @@ SnowflakeV2Config:
   - name: task.target_completion_interval
     field_type: String
     required: false
+  - name: cdc.protocol.version
+    field_type: u32
+    comments: |-
+      Internal generation stamp persisted in new sink catalogs. Its absence identifies a sink
+      created by the legacy Snowpipe-based CDC protocol.
+    required: false
   - name: jdbc.url
     field_type: String
     required: false
