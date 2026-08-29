@@ -53,14 +53,14 @@ use crate::sink::{
 pub const SNOWFLAKE_SINK_V2: &str = "snowflake_v2";
 
 const SNOWFLAKE_CDC_BATCH_TABLE_PREFIX: &str = "rw_snowflake_sink_cdc_batch";
+const SNOWFLAKE_CDC_HANDOFF_MARKER_TASK_PREFIX: &str = "rw_snowflake_sink_cdc_handoff";
+const SNOWFLAKE_CDC_HANDOFF_MARKER_TASK_COMMENT: &str =
+    "RisingWave Snowflake CDC handoff marker. Do not modify.";
 const SNOWFLAKE_CDC_STAGE_SUFFIX: &str = "__rw_cdc_v2";
 const SNOWFLAKE_CDC_TASK_PREFIX: &str = "rw_snowflake_sink_cdc_task";
 const SNOWFLAKE_MAX_IDENTIFIER_LENGTH: usize = 255;
 const SNOWFLAKE_TASK_QUIESCENCE_TIMEOUT_SECONDS: u32 = 60;
 const SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS: u32 = 600;
-const SNOWFLAKE_LEGACY_PIPE_REFRESH_SUBMITTED_MARKER: &str =
-    "RW_SNOWFLAKE_CDC_HANDOFF_V2_REFRESH_SUBMITTED";
-const SNOWFLAKE_LEGACY_PIPE_HANDOFF_COMPLETE_MARKER: &str = "RW_SNOWFLAKE_CDC_HANDOFF_V2_COMPLETE";
 
 const AUTH_METHOD_PASSWORD: &str = "password";
 const AUTH_METHOD_KEY_PAIR_FILE: &str = "key_pair_file";
@@ -80,6 +80,21 @@ fn build_snowflake_cdc_stage_path(target_table_name: &str, sink_id: SinkId) -> S
 
 fn build_snowflake_cdc_batch_table_name(sink_id: u32) -> String {
     format!("{SNOWFLAKE_CDC_BATCH_TABLE_PREFIX}_{sink_id}")
+}
+
+fn build_snowflake_cdc_handoff_marker_task_name(
+    cdc_table_name: &str,
+    target_table_name: &str,
+    sink_id: u32,
+) -> String {
+    let mut hasher = XxHash64Builder.build_hasher();
+    hasher.write(cdc_table_name.as_bytes());
+    hasher.write_u8(0);
+    hasher.write(target_table_name.as_bytes());
+    format!(
+        "{SNOWFLAKE_CDC_HANDOFF_MARKER_TASK_PREFIX}_{sink_id}_{:016x}",
+        hasher.finish()
+    )
 }
 
 fn build_legacy_snowflake_merge_task_name(
@@ -1106,9 +1121,10 @@ impl SnowflakeJniClient {
         // New upsert writers use a sibling stage prefix, so the legacy pipe cannot see their files.
         // Drain and pause the old pipe before starting the new task. This makes every queued legacy
         // row visible to the first snapshot and prevents a delayed legacy row from overwriting a
-        // newer row in a later task run. An empty, paused pipe marks a completed handoff and is not
-        // resumed on later coordinator restarts. Snowflake refresh only discovers files staged in
-        // the preceding seven days, so older unqueued files must be reconciled before upgrading.
+        // newer row in a later task run. A sink-specific marker task records that RisingWave paused
+        // the empty pipe, so an operator-paused pipe is not mistaken for a completed handoff on a
+        // later coordinator restart. Snowflake refresh only discovers files staged in the preceding
+        // seven days, so older unqueued files must be reconciled before upgrading.
         if self.snowflake_task_context.task_name.is_some()
             && self.snowflake_task_context.stage.is_some()
         {
@@ -1243,6 +1259,9 @@ fn build_drain_legacy_pipe_sqls(snowflake_task_context: &SnowflakeTaskContext) -
         database,
         schema_name,
         stage,
+        sink_id,
+        warehouse,
+        task_serverless,
         ..
     } = snowflake_task_context;
     let pipe_name = format!("{target_table_name}_pipe");
@@ -1269,8 +1288,29 @@ fn build_drain_legacy_pipe_sqls(snowflake_task_context: &SnowflakeTaskContext) -
     );
     let legacy_stage_path_literal = legacy_stage_path.replace('\'', "''");
     let timeout = SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS;
-    let refresh_submitted_marker = SNOWFLAKE_LEGACY_PIPE_REFRESH_SUBMITTED_MARKER;
-    let handoff_complete_marker = SNOWFLAKE_LEGACY_PIPE_HANDOFF_COMPLETE_MARKER;
+    let marker_task_name = build_snowflake_cdc_handoff_marker_task_name(
+        cdc_table_name
+            .as_deref()
+            .expect("intermediate table is required for legacy pipe handoff"),
+        target_table_name,
+        *sink_id,
+    );
+    let marker_task_name_literal = marker_task_name.replace('\'', "''");
+    let full_marker_task_name =
+        format!(r#""{}"."{}"."{}""#, database, schema_name, marker_task_name);
+    let full_schema_name = format!(r#""{}"."{}""#, database, schema_name);
+    let database_name_literal = database.replace('\'', "''");
+    let marker_task_comment = SNOWFLAKE_CDC_HANDOFF_MARKER_TASK_COMMENT;
+    let marker_task_compute_clause = if *task_serverless {
+        "USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE = 'XSMALL'".to_owned()
+    } else {
+        format!(
+            "WAREHOUSE = {}",
+            warehouse
+                .as_ref()
+                .expect("warehouse is required for user-managed Snowflake tasks")
+        )
+    };
 
     let drain_pipe_sql = format!(
         r#"EXECUTE IMMEDIATE $$
@@ -1279,14 +1319,15 @@ DECLARE
     pipe_pause_timeout EXCEPTION (-20003, 'Timed out waiting for the legacy RisingWave Snowflake sink pipe to pause.');
     invalid_pipe_state EXCEPTION (-20004, 'The legacy RisingWave Snowflake sink pipe must be running before the first upgrade handoff.');
     unexpected_pipe_definition EXCEPTION (-20005, 'The existing Snowflake pipe is not the legacy pipe owned by this RisingWave upsert sink.');
+    unexpected_handoff_marker EXCEPTION (-20006, 'A Snowflake task conflicts with the RisingWave legacy pipe handoff marker.');
     pipe_status VARIANT;
     pipe_definition STRING;
-    pipe_comment STRING;
     execution_state STRING;
     pending_file_count NUMBER;
     pending_history_refresh_jobs_count NUMBER;
-    refresh_submitted BOOLEAN;
-    handoff_complete BOOLEAN;
+    marker_name_count NUMBER;
+    owned_marker_count NUMBER;
+    marker_exists BOOLEAN;
     attempts NUMBER DEFAULT 0;
 BEGIN
     pipe_status := PARSE_JSON(SYSTEM$PIPE_STATUS('{full_pipe_name_literal}'));
@@ -1296,26 +1337,28 @@ BEGIN
     IF (execution_state = 'STOPPED_MISSING_PIPE') THEN
         RETURN 'Legacy pipe does not exist';
     END IF;
-    SELECT "DEFINITION", "COMMENT"
-    INTO :pipe_definition, :pipe_comment
+    SELECT "DEFINITION"
+    INTO :pipe_definition
     FROM {database_identifier}.INFORMATION_SCHEMA.PIPES
     WHERE "PIPE_SCHEMA" = '{schema_name_literal}' AND "PIPE_NAME" = '{pipe_name_literal}';
     IF (POSITION('{full_cdc_table_name_literal}' IN pipe_definition) = 0 OR
         POSITION('{legacy_stage_path_literal}' IN pipe_definition) = 0) THEN
         RAISE unexpected_pipe_definition;
     END IF;
-    refresh_submitted := COALESCE(pipe_comment = '{refresh_submitted_marker}', FALSE);
-    handoff_complete := COALESCE(pipe_comment = '{handoff_complete_marker}', FALSE);
-    IF (handoff_complete) THEN
-        IF (execution_state = 'PAUSED' AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
-            RETURN 'Legacy pipe handoff is already complete';
-        END IF;
-        RAISE invalid_pipe_state;
+    SHOW TASKS LIKE '{marker_task_name_literal}' IN SCHEMA {full_schema_name};
+    SELECT COUNT(*), COALESCE(COUNT_IF("comment" = '{marker_task_comment}'), 0)
+    INTO :marker_name_count, :owned_marker_count
+    FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))
+    WHERE "database_name" = '{database_name_literal}'
+      AND "schema_name" = '{schema_name_literal}'
+      AND "name" = '{marker_task_name_literal}';
+    IF (marker_name_count > 0 AND owned_marker_count = 0) THEN
+        RAISE unexpected_handoff_marker;
     END IF;
+    marker_exists := owned_marker_count = 1;
     IF (execution_state = 'PAUSED') THEN
-        IF (refresh_submitted AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
-            EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} SET COMMENT = ''{handoff_complete_marker}''';
-            RETURN 'Legacy pipe handoff is complete';
+        IF (marker_exists AND pending_file_count = 0 AND pending_history_refresh_jobs_count = 0) THEN
+            RETURN 'Legacy pipe handoff is already complete';
         END IF;
         RAISE invalid_pipe_state;
     END IF;
@@ -1323,10 +1366,9 @@ BEGIN
         RAISE invalid_pipe_state;
     END IF;
 
-    IF (NOT refresh_submitted) THEN
-        EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} REFRESH';
-        EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} SET COMMENT = ''{refresh_submitted_marker}''';
-    END IF;
+    -- Repeating REFRESH after an interrupted attempt is safe because Snowpipe load history
+    -- prevents previously loaded files from being queued again.
+    EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} REFRESH';
 
     attempts := 0;
     WHILE (attempts <= {timeout}) DO
@@ -1347,6 +1389,24 @@ BEGIN
         attempts := attempts + 1;
     END WHILE;
 
+    -- Record ownership before pausing so a pre-upgrade operator-paused pipe is never mistaken for
+    -- a completed handoff. Keep this state off the pipe to preserve its comment and avoid requiring
+    -- the OWNERSHIP privilege when OPERATE is otherwise sufficient.
+    CREATE TASK IF NOT EXISTS {full_marker_task_name}
+    {marker_task_compute_clause}
+    COMMENT = '{marker_task_comment}'
+    AS SELECT 1;
+    SHOW TASKS LIKE '{marker_task_name_literal}' IN SCHEMA {full_schema_name};
+    SELECT COUNT(*), COALESCE(COUNT_IF("comment" = '{marker_task_comment}'), 0)
+    INTO :marker_name_count, :owned_marker_count
+    FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))
+    WHERE "database_name" = '{database_name_literal}'
+      AND "schema_name" = '{schema_name_literal}'
+      AND "name" = '{marker_task_name_literal}';
+    IF (marker_name_count != 1 OR owned_marker_count != 1) THEN
+        RAISE unexpected_handoff_marker;
+    END IF;
+
     EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} SET PIPE_EXECUTION_PAUSED = TRUE';
 
     attempts := 0;
@@ -1364,7 +1424,6 @@ BEGIN
         CALL SYSTEM$WAIT(1, 'SECONDS');
         attempts := attempts + 1;
     END WHILE;
-    EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS {full_pipe_name_literal} SET COMMENT = ''{handoff_complete_marker}''';
     RETURN 'Legacy pipe handoff is complete';
 END;
 $$"#
@@ -1972,6 +2031,8 @@ END;"#;
             cdc_table_name: Some("reservations_cdc".to_owned()),
             database: "test_db".to_owned(),
             schema_name: "test_schema".to_owned(),
+            sink_id: 7,
+            warehouse: Some("test_warehouse".to_owned()),
             stage: Some("RW_S3_STAGE".to_owned()),
             stage_path: Some("reservations__rw_cdc_v2_7".to_owned()),
             ..Default::default()
@@ -1994,16 +2055,20 @@ END;"#;
         assert!(drain_sql.contains(
             r#"POSITION('@"test_db"."test_schema"."RW_S3_STAGE"/reservations/' IN pipe_definition) = 0"#
         ));
+        let marker_task_name =
+            build_snowflake_cdc_handoff_marker_task_name("reservations_cdc", "reservations", 7);
         assert!(drain_sql.contains(&format!(
-            "COALESCE(pipe_comment = '{}', FALSE)",
-            SNOWFLAKE_LEGACY_PIPE_REFRESH_SUBMITTED_MARKER
+            r#"SHOW TASKS LIKE '{marker_task_name}' IN SCHEMA "test_db"."test_schema""#
         )));
         assert!(drain_sql.contains(&format!(
-            "COALESCE(pipe_comment = '{}', FALSE)",
-            SNOWFLAKE_LEGACY_PIPE_HANDOFF_COMPLETE_MARKER
+            r#"CREATE TASK IF NOT EXISTS "test_db"."test_schema"."{marker_task_name}" WAREHOUSE = test_warehouse COMMENT = '{}' AS SELECT 1"#,
+            SNOWFLAKE_CDC_HANDOFF_MARKER_TASK_COMMENT
         )));
         assert!(drain_sql.contains("IF (execution_state = 'PAUSED') THEN"));
-        assert!(!drain_sql.contains("Legacy pipe is already drained and paused"));
+        assert!(drain_sql.contains("IF (marker_exists AND pending_file_count = 0"));
+        assert!(!drain_sql.contains(
+            "ALTER PIPE IF EXISTS \"test_db\".\"test_schema\".\"reservations_pipe\" SET COMMENT"
+        ));
         assert_eq!(
             drain_sql
                 .matches("GET(pipe_status, 'pendingHistoryRefreshJobsCount')")
@@ -2014,7 +2079,7 @@ END;"#;
             drain_sql
                 .matches("pending_file_count = 0 AND pending_history_refresh_jobs_count = 0")
                 .count(),
-            4
+            3
         );
         assert!(drain_sql.contains(
             r#"EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" REFRESH'"#
@@ -2023,28 +2088,39 @@ END;"#;
             r#"EXECUTE IMMEDIATE 'ALTER PIPE IF EXISTS "test_db"."test_schema"."reservations_pipe" SET PIPE_EXECUTION_PAUSED = TRUE'"#
         ));
         let refresh_position = drain_sql.find("reservations_pipe\" REFRESH").unwrap();
-        let refresh_marker_position = drain_sql
+        let marker_position = drain_sql
             .find(&format!(
-                "reservations_pipe\" SET COMMENT = ''{}''",
-                SNOWFLAKE_LEGACY_PIPE_REFRESH_SUBMITTED_MARKER
+                "CREATE TASK IF NOT EXISTS \"test_db\".\"test_schema\".\"{marker_task_name}\""
             ))
             .unwrap();
         let pause_position = drain_sql
             .find("reservations_pipe\" SET PIPE_EXECUTION_PAUSED = TRUE")
             .unwrap();
-        let complete_marker_position = drain_sql
-            .rfind(&format!(
-                "reservations_pipe\" SET COMMENT = ''{}''",
-                SNOWFLAKE_LEGACY_PIPE_HANDOFF_COMPLETE_MARKER
-            ))
-            .unwrap();
-        assert!(refresh_position < refresh_marker_position);
-        assert!(refresh_marker_position < pause_position);
-        assert!(pause_position < complete_marker_position);
+        assert!(refresh_position < marker_position);
+        assert!(marker_position < pause_position);
         assert!(drain_sql.contains(&format!(
             "IF (attempts = {}) THEN",
             SNOWFLAKE_LEGACY_PIPE_DRAIN_TIMEOUT_SECONDS
         )));
+    }
+
+    #[test]
+    fn test_serverless_legacy_pipe_handoff_uses_serverless_marker_task() {
+        let context = SnowflakeTaskContext {
+            target_table_name: "reservations".to_owned(),
+            cdc_table_name: Some("reservations_cdc".to_owned()),
+            database: "test_db".to_owned(),
+            schema_name: "test_schema".to_owned(),
+            sink_id: 7,
+            task_serverless: true,
+            stage: Some("RW_S3_STAGE".to_owned()),
+            ..Default::default()
+        };
+
+        let drain_sql = normalize_sql(&build_drain_legacy_pipe_sqls(&context)[0]);
+        assert!(drain_sql.contains(
+            "USER_TASK_MANAGED_INITIAL_WAREHOUSE_SIZE = 'XSMALL' COMMENT = 'RisingWave Snowflake CDC handoff marker. Do not modify.' AS SELECT 1"
+        ));
     }
 
     #[test]
@@ -2063,6 +2139,14 @@ END;"#;
         assert_ne!(
             build_snowflake_cdc_stage_path("target", sink_1),
             build_snowflake_cdc_stage_path("target", sink_2)
+        );
+        let marker_task_name =
+            build_snowflake_cdc_handoff_marker_task_name("cdc", "target", sink_1.as_raw_id());
+        assert!(marker_task_name.starts_with("rw_snowflake_sink_cdc_handoff_"));
+        assert!(marker_task_name.len() <= SNOWFLAKE_MAX_IDENTIFIER_LENGTH);
+        assert_ne!(
+            marker_task_name,
+            build_snowflake_cdc_handoff_marker_task_name("cdc", "target", sink_2.as_raw_id())
         );
         let task_name = build_snowflake_merge_task_name("cdc", "target", sink_1.as_raw_id());
         assert!(task_name.starts_with("rw_snowflake_sink_cdc_task_"));
